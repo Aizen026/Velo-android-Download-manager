@@ -68,8 +68,7 @@ class HttpProbeClient(private val okHttpClient: OkHttpClient) {
         val reqBuilder = Request.Builder()
             .url(url)
             .head()
-            .header("User-Agent", userAgent)
-        customHeaders.forEach { (k, v) -> reqBuilder.header(k, v) }
+        applyStandardBrowserHeaders(reqBuilder, userAgent, customHeaders)
 
         val startedAt = System.currentTimeMillis()
         okHttpClient.newCall(reqBuilder.build()).execute().use { response ->
@@ -100,9 +99,8 @@ class HttpProbeClient(private val okHttpClient: OkHttpClient) {
         val reqBuilder = Request.Builder()
             .url(url)
             .get()
-            .header("User-Agent", userAgent)
             .header("Range", "bytes=0-0")
-        customHeaders.forEach { (k, v) -> reqBuilder.header(k, v) }
+        applyStandardBrowserHeaders(reqBuilder, userAgent, customHeaders)
 
         val startedAt = System.currentTimeMillis()
         okHttpClient.newCall(reqBuilder.build()).execute().use { response ->
@@ -200,6 +198,24 @@ class HttpProbeClient(private val okHttpClient: OkHttpClient) {
     companion object {
         val DEFAULT_USER_AGENT: String
             get() = UserAgentProfile.CHROME_MOBILE.headerValue
+
+        fun applyStandardBrowserHeaders(
+            builder: Request.Builder,
+            defaultUserAgent: String,
+            customHeaders: Map<String, String>
+        ) {
+            val langTag = Locale.getDefault().toLanguageTag().ifBlank { "en-US" }
+            builder
+                .header("User-Agent", defaultUserAgent)
+                .header("Accept", "*/*")
+                .header("Accept-Language", "$langTag,en;q=0.9")
+                .header("Accept-Encoding", "identity")
+            customHeaders.forEach { (k, v) ->
+                if (k.isNotBlank() && v.isNotBlank()) {
+                    builder.header(k.trim(), v.trim())
+                }
+            }
+        }
 
         fun resolveFileName(
             contentDisposition: String?,

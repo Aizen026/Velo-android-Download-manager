@@ -6,6 +6,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.view.ViewGroup
+import android.webkit.CookieManager
 import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
@@ -108,13 +109,14 @@ private val QUICK_BOOKMARKS = listOf(
 @Composable
 fun GrabberScreen(
     state: GrabberUiState,
+    userAgent: String,
     onAddressInputChange: (String) -> Unit,
     onNavigateTo: (String) -> Unit,
     onPageUpdate: (url: String?, title: String?, loading: Boolean, progress: Int) -> Unit,
     onResourceCaptured: (CapturedResource) -> Unit,
     onToggleDetectedSheet: (Boolean) -> Unit,
     onClearCaptured: () -> Unit,
-    onSendToQueue: (url: String, source: String) -> Unit,
+    onSendToQueue: (url: String, source: String, sessionHeaders: String) -> Unit,
     modifier: Modifier = Modifier
 ) {
     val glass = LocalGlassColors.current
@@ -400,11 +402,25 @@ fun GrabberScreen(
                                         settings.mediaPlaybackRequiresUserGesture = true
                                         settings.cacheMode = WebSettings.LOAD_DEFAULT
                                         settings.mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+                                        settings.userAgentString = userAgent
 
-                                        setDownloadListener { url, _, contentDisposition, mimeType, contentLength ->
+                                        runCatching {
+                                            val cm = CookieManager.getInstance()
+                                            cm.setAcceptCookie(true)
+                                            cm.setAcceptThirdPartyCookies(this, true)
+                                        }
+
+                                        setDownloadListener { url, dlUserAgent, contentDisposition, mimeType, contentLength ->
                                             if (!url.isNullOrBlank()) {
+                                                val pageUrl = this.url ?: state.currentUrl
                                                 val fileName = HttpProbeClient.resolveFileName(contentDisposition, url, mimeType)
                                                 val host = runCatching { URI(url).host.orEmpty() }.getOrDefault("web")
+                                                val effectiveUa = dlUserAgent?.takeIf { it.isNotBlank() } ?: userAgent
+                                                val sessionHeaders = buildGrabberSessionHeaders(
+                                                    targetUrl = url,
+                                                    refererUrl = pageUrl,
+                                                    userAgent = effectiveUa
+                                                )
                                                 latestOnResourceCaptured(
                                                     CapturedResource(
                                                         url = url,
@@ -413,10 +429,11 @@ fun GrabberScreen(
                                                         mimeType = mimeType ?: "application/octet-stream",
                                                         category = DownloadCategory.classify(fileName, mimeType),
                                                         contentLength = contentLength,
-                                                        source = "Browser Download"
+                                                        source = "Browser Download",
+                                                        refererUrl = pageUrl
                                                     )
                                                 )
-                                                latestOnSendToQueue(url, "Link Grabber")
+                                                latestOnSendToQueue(url, "Link Grabber", sessionHeaders)
                                             }
                                         }
 
@@ -452,7 +469,7 @@ fun GrabberScreen(
                                                         if (!rawResult.isNullOrBlank() && rawResult != "null") {
                                                             val unquoted = rawResult.trim('"').replace("\\n", "\n")
                                                             unquoted.lineSequence().forEach { candidate ->
-                                                                detectDownloadableUrl(candidate, "Page Link")?.let(latestOnResourceCaptured)
+                                                                detectDownloadableUrl(candidate, "Page Link", url)?.let(latestOnResourceCaptured)
                                                             }
                                                         }
                                                     }
@@ -465,7 +482,8 @@ fun GrabberScreen(
                                             ): WebResourceResponse? {
                                                 val reqUrl = request?.url?.toString()
                                                 if (!reqUrl.isNullOrBlank()) {
-                                                    val detected = detectDownloadableUrl(reqUrl, "Network Sniff")
+                                                    val ref = request.requestHeaders?.get("Referer") ?: state.currentUrl
+                                                    val detected = detectDownloadableUrl(reqUrl, "Network Sniff", ref)
                                                     if (detected != null) {
                                                         mainHandler.post { latestOnResourceCaptured(detected) }
                                                     }
@@ -613,8 +631,13 @@ fun GrabberScreen(
                                     Spacer(Modifier.width(8.dp))
                                     FilledTonalButton(
                                         onClick = {
+                                            val sessionHeaders = buildGrabberSessionHeaders(
+                                                targetUrl = res.url,
+                                                refererUrl = res.refererUrl ?: state.currentUrl,
+                                                userAgent = webViewRef?.settings?.userAgentString ?: userAgent
+                                            )
                                             onToggleDetectedSheet(false)
-                                            onSendToQueue(res.url, "Link Grabber")
+                                            onSendToQueue(res.url, "Link Grabber", sessionHeaders)
                                         },
                                         modifier = Modifier.height(44.dp)
                                     ) {
@@ -632,7 +655,45 @@ fun GrabberScreen(
     }
 }
 
-private fun detectDownloadableUrl(url: String, source: String): CapturedResource? {
+private fun buildGrabberSessionHeaders(
+    targetUrl: String,
+    refererUrl: String?,
+    userAgent: String
+): String {
+    val lines = mutableListOf<String>()
+    if (userAgent.isNotBlank()) {
+        lines.add("User-Agent: ${userAgent.trim()}")
+    }
+    val validReferer = refererUrl?.trim()?.takeIf {
+        it.startsWith("http://", ignoreCase = true) || it.startsWith("https://", ignoreCase = true)
+    }
+    if (!validReferer.isNullOrBlank()) {
+        lines.add("Referer: $validReferer")
+    }
+    val cookie = runCatching {
+        val cm = CookieManager.getInstance()
+        val direct = cm.getCookie(targetUrl)
+        if (!direct.isNullOrBlank()) {
+            direct
+        } else if (!validReferer.isNullOrBlank()) {
+            val targetHost = runCatching { URI(targetUrl).host }.getOrNull()
+            val refHost = runCatching { URI(validReferer).host }.getOrNull()
+            if (targetHost != null && targetHost.equals(refHost, ignoreCase = true)) {
+                cm.getCookie(validReferer)
+            } else null
+        } else null
+    }.getOrNull()
+    if (!cookie.isNullOrBlank()) {
+        lines.add("Cookie: ${cookie.trim()}")
+    }
+    return lines.joinToString("\n")
+}
+
+private fun detectDownloadableUrl(
+    url: String,
+    source: String,
+    refererUrl: String? = null
+): CapturedResource? {
     val cleanPath = url.substringBefore('?').substringBefore('#')
     val ext = cleanPath.substringAfterLast('.', "").lowercase(Locale.US)
     if (ext !in DOWNLOADABLE_EXTENSIONS) return null
@@ -646,6 +707,7 @@ private fun detectDownloadableUrl(url: String, source: String): CapturedResource
         host = host,
         mimeType = "application/octet-stream",
         category = category,
-        source = source
+        source = source,
+        refererUrl = refererUrl
     )
 }

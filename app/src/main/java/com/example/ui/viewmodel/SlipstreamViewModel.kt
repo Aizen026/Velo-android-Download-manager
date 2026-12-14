@@ -223,7 +223,8 @@ class SlipstreamViewModel(application: Application) : AndroidViewModel(applicati
     fun openAddSheet(
         prefillUrl: String = "",
         sourceLabel: String? = null,
-        autoProbe: Boolean = false
+        autoProbe: Boolean = false,
+        prefillHeaders: String = ""
     ) {
         val defaultConn = preferences.value.defaultConnections
         _addSheetState.value = AddDownloadUiState(
@@ -232,7 +233,7 @@ class SlipstreamViewModel(application: Application) : AndroidViewModel(applicati
             fileNameInput = "",
             connections = defaultConn,
             priority = QueuePriority.NORMAL,
-            customHeadersInput = "",
+            customHeadersInput = prefillHeaders,
             mirrorUrlsInput = "",
             expectedChecksumInput = "",
             probeState = ProbeUiState.Idle,

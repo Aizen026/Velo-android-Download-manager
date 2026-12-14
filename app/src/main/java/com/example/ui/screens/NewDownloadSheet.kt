@@ -109,8 +109,15 @@ fun NewDownloadSheet(
                         style = MaterialTheme.typography.headlineSmall
                     )
                     if (!state.sourceLabel.isNullOrBlank()) {
+                        val hasCookie = state.customHeadersInput.contains("Cookie:", ignoreCase = true)
+                        val hasReferer = state.customHeadersInput.contains("Referer:", ignoreCase = true)
+                        val contextSummary = buildList {
+                            add(state.sourceLabel)
+                            if (hasCookie) add("Cookie")
+                            if (hasReferer) add("Referer")
+                        }.joinToString(" · ")
                         Text(
-                            text = "Captured via ${state.sourceLabel}",
+                            text = "Captured via $contextSummary",
                             style = StreamMonoSmall,
                             color = MaterialTheme.colorScheme.primary
                         )

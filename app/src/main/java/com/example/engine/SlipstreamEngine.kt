@@ -809,13 +809,26 @@ class SlipstreamEngine(
             return
         }
 
+        val sourceHost = runCatching { URI(sourceUrl).host }.getOrNull() ?: task.host
+        val isSameHost = sourceHost.equals(task.host, ignoreCase = true)
+        val safeHeaders = if (isSameHost) {
+            customHeaders
+        } else {
+            customHeaders.filterKeys { key ->
+                !key.equals("Cookie", ignoreCase = true) &&
+                    !key.equals("Authorization", ignoreCase = true)
+            }
+        }
+
         val reqBuilder = Request.Builder()
             .url(sourceUrl)
             .get()
-            .header("User-Agent", prefs.userAgentProfile.headerValue)
             .header("Connection", "keep-alive")
-
-        customHeaders.forEach { (k, v) -> reqBuilder.header(k, v) }
+        HttpProbeClient.applyStandardBrowserHeaders(
+            builder = reqBuilder,
+            defaultUserAgent = prefs.userAgentProfile.headerValue,
+            customHeaders = safeHeaders
+        )
 
         val isRangedRequest = task.supportsRanges && endOffset >= 0L
         if (isRangedRequest) {
@@ -979,12 +992,25 @@ class SlipstreamEngine(
         if (endOffset < startOffset || segment.status != SegmentStatus.ACTIVE) return
 
         runCatching {
+            val sourceHost = runCatching { URI(sourceUrl).host }.getOrNull() ?: task.host
+            val isSameHost = sourceHost.equals(task.host, ignoreCase = true)
+            val safeHeaders = if (isSameHost) {
+                task.parsedHeaders()
+            } else {
+                task.parsedHeaders().filterKeys { key ->
+                    !key.equals("Cookie", ignoreCase = true) &&
+                        !key.equals("Authorization", ignoreCase = true)
+                }
+            }
             val reqBuilder = Request.Builder()
                 .url(sourceUrl)
                 .get()
-                .header("User-Agent", prefs.userAgentProfile.headerValue)
                 .header("Range", "bytes=$startOffset-$endOffset")
-            task.parsedHeaders().forEach { (k, v) -> reqBuilder.header(k, v) }
+            HttpProbeClient.applyStandardBrowserHeaders(
+                builder = reqBuilder,
+                defaultUserAgent = prefs.userAgentProfile.headerValue,
+                customHeaders = safeHeaders
+            )
 
             okHttpClient.newCall(reqBuilder.build()).execute().use { response ->
                 if (response.code != 206) return

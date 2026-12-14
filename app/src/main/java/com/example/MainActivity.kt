@@ -375,17 +375,19 @@ private fun SlipstreamAppRoot(viewModel: SlipstreamViewModel) {
 
                                 AppTab.GRABBER -> GrabberScreen(
                                     state = grabberState,
+                                    userAgent = preferences.userAgentProfile.headerValue,
                                     onAddressInputChange = viewModel::updateGrabberAddressInput,
                                     onNavigateTo = viewModel::navigateGrabberTo,
                                     onPageUpdate = viewModel::onGrabberPageUpdate,
                                     onResourceCaptured = viewModel::recordCapturedResource,
                                     onToggleDetectedSheet = viewModel::setGrabberSheetVisible,
                                     onClearCaptured = viewModel::clearCapturedResources,
-                                    onSendToQueue = { url, source ->
+                                    onSendToQueue = { url, source, sessionHeaders ->
                                         viewModel.openAddSheet(
                                             prefillUrl = url,
                                             sourceLabel = source,
-                                            autoProbe = true
+                                            autoProbe = true,
+                                            prefillHeaders = sessionHeaders
                                         )
                                     }
                                 )

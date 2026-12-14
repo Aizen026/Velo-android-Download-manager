@@ -284,6 +284,7 @@ data class CapturedResource(
     val category: DownloadCategory,
     val contentLength: Long = -1L,
     val source: String = "Network",
+    val refererUrl: String? = null,
     val capturedAt: Long = System.currentTimeMillis()
 )
 

@@ -78,6 +78,7 @@ sealed interface EngineEvent {
 class SlipstreamEngine(
     private val context: Context,
     private val okHttpClient: OkHttpClient,
+    private val multiSocketClient: OkHttpClient,
     private val probeClient: HttpProbeClient,
     private val repository: DownloadRepository,
     private val hostLimitsGuard: HostLimitsGuard,
@@ -89,8 +90,19 @@ class SlipstreamEngine(
     private val schedulerMutex = Mutex()
     private val bandwidthLimiter = BandwidthLimiter()
 
-    val networkPowerMonitor = NetworkPowerMonitor(context) { env ->
-        scope.launch { handleEnvironmentTransition(env) }
+    val networkPowerMonitor = NetworkPowerMonitor(
+        context = context,
+        onEnvironmentChanged = { env ->
+            scope.launch { handleEnvironmentTransition(env) }
+        },
+        onNetworkHandoff = {
+            evictAllConnections()
+        }
+    )
+
+    fun evictAllConnections() {
+        runCatching { okHttpClient.connectionPool.evictAll() }
+        runCatching { multiSocketClient.connectionPool.evictAll() }
     }
 
     private val _telemetry = MutableStateFlow<Map<Long, TaskTelemetry>>(emptyMap())
@@ -213,13 +225,18 @@ class SlipstreamEngine(
         }
     }
 
-    fun deleteTask(taskId: Long, deleteLocalFile: Boolean = true) {
+    fun deleteTask(taskId: Long, deleteLocalFile: Boolean = false) {
         scope.launch {
             activeJobs.remove(taskId)?.cancel()
             activeHostsByTask.remove(taskId)
             val task = repository.getTaskById(taskId)
-            if (deleteLocalFile && task != null && task.stagingPath.isNotBlank()) {
-                runCatching { File(task.stagingPath).delete() }
+            if (deleteLocalFile && task != null) {
+                if (task.stagingPath.isNotBlank()) {
+                    runCatching { File(task.stagingPath).delete() }
+                }
+                if (!task.exportedUri.isNullOrBlank()) {
+                    StorageExporter.deleteExportedFile(context, task.exportedUri)
+                }
             }
             repository.deleteTaskById(taskId)
             _telemetry.update { it - taskId }
@@ -530,6 +547,8 @@ class SlipstreamEngine(
         val sessionStartMs = System.currentTimeMillis()
         val mirrorCandidates = (listOf(task.url) + task.parsedMirrors()).distinct()
         val mirrorIndex = AtomicInteger(mirrorCandidates.indexOf(activeSourceRef.get()).coerceAtLeast(0))
+        // Pinned final CDN URL after redirects so subsequent lanes/retries hit the same fast edge node
+        val resolvedCdnUrlRef = AtomicReference<String?>(null)
 
         val telemetryJob = launch {
             var prevBytes = coordinator.totalDownloadedBytes()
@@ -570,7 +589,7 @@ class SlipstreamEngine(
                 history.addLast(speed)
 
                 val snapshots = coordinator.snapshotSegments(elapsedMs, now)
-                val currentSourceHost = runCatching { URI(activeSourceRef.get()).host }.getOrNull() ?: task.host
+                val currentSourceHost = runCatching { URI(resolvedCdnUrlRef.get() ?: activeSourceRef.get()).host }.getOrNull() ?: task.host
                 _telemetry.update { map ->
                     map + (task.id to TaskTelemetry(
                         taskId = task.id,
@@ -606,9 +625,10 @@ class SlipstreamEngine(
                     delay(2_000L)
                     val now = System.currentTimeMillis()
 
-                    // 1. Recycle zombie stalled lanes (>12s with 0 bytes)
+                    // 1. Recycle zombie stalled lanes (>12s with 0 bytes) without burning real failure retries
                     val stalledLanes = coordinator.findStalledActiveSegments(now, STALL_TIMEOUT_MS)
                     for (stalled in stalledLanes) {
+                        stalled.watchdogCancelled.set(true)
                         stalled.activeCall.getAndSet(null)?.cancel()
                         coordinator.stallRecoveryCount.incrementAndGet()
                     }
@@ -620,7 +640,7 @@ class SlipstreamEngine(
                             launch {
                                 executeHedgedTailTransfer(
                                     task = task,
-                                    sourceUrl = activeSourceRef.get(),
+                                    sourceUrl = resolvedCdnUrlRef.get() ?: activeSourceRef.get(),
                                     segment = tailCandidate,
                                     coordinator = coordinator,
                                     channel = channel,
@@ -634,11 +654,26 @@ class SlipstreamEngine(
         } else null
 
         try {
+            val aimdLastSpeed = java.util.concurrent.atomic.AtomicLong(0L)
+            val aimdPlateauCount = AtomicInteger(0)
             val workers = List(workerSlots) { workerIdx ->
                 launch {
-                    // Gradual lane ramp-up: launch first 2 immediately, stagger subsequent lanes
+                    // Gradual lane ramp-up with optional throughput-guided AIMD plateau detection
                     if (prefs.gradualRampUpEnabled && workerIdx >= 2) {
                         delay((workerIdx - 1) * RAMP_UP_STEP_MS)
+                        if (prefs.adaptiveLaneAimd && workerIdx >= 4) {
+                            val currentSpeed = coordinator.currentSpeedBytesPerSec.get()
+                            val prevSpeed = aimdLastSpeed.getAndSet(currentSpeed)
+                            if (prevSpeed >= AIMD_MIN_SPEED_BYTES && currentSpeed < (prevSpeed * 1.05).toLong()) {
+                                val plateaus = aimdPlateauCount.incrementAndGet()
+                                if (plateaus >= 2) {
+                                    coordinator.maxWorkers.updateAndGet { cur -> minOf(cur, workerIdx) }
+                                    return@launch
+                                }
+                            } else if (currentSpeed > prevSpeed) {
+                                aimdPlateauCount.set(0)
+                            }
+                        }
                     }
                     workerLoop(
                         workerSlotIndex = workerIdx,
@@ -649,7 +684,8 @@ class SlipstreamEngine(
                         prefs = prefs,
                         mirrorCandidates = mirrorCandidates,
                         mirrorIndex = mirrorIndex,
-                        activeSourceRef = activeSourceRef
+                        activeSourceRef = activeSourceRef,
+                        resolvedCdnUrlRef = resolvedCdnUrlRef
                     )
                 }
             }
@@ -657,6 +693,8 @@ class SlipstreamEngine(
         } finally {
             watchdogJob?.cancel()
             telemetryJob.cancel()
+            // Ensure OS page cache is committed to flash storage before checkpointing/finalizing
+            runCatching { channel.force(false) }
             coordinator.activeDurationMs.set(
                 baseActiveMs + (System.currentTimeMillis() - sessionStartMs).coerceAtLeast(0L)
             )
@@ -673,14 +711,15 @@ class SlipstreamEngine(
         prefs: AppPreferences,
         mirrorCandidates: List<String>,
         mirrorIndex: AtomicInteger,
-        activeSourceRef: AtomicReference<String>
+        activeSourceRef: AtomicReference<String>,
+        resolvedCdnUrlRef: AtomicReference<String?>
     ) {
         val headers = task.parsedHeaders()
         while (true) {
             if (coordinator.needsSingleStreamRestart || coordinator.linkExpiredStatusCode != null) return
             if (workerSlotIndex >= coordinator.maxWorkers.get()) return
 
-            val currentSourceUrl = activeSourceRef.get()
+            val currentSourceUrl = resolvedCdnUrlRef.get() ?: activeSourceRef.get()
             val currentHost = runCatching { URI(currentSourceUrl).host }.getOrNull() ?: task.host
             val backoffMs = hostLimitsGuard.getBackoffDelayMs(currentHost)
             if (backoffMs > 0L) {
@@ -702,14 +741,22 @@ class SlipstreamEngine(
                     coordinator = coordinator,
                     channel = channel,
                     activeWorkerCount = activeWorkerCount,
-                    prefs = prefs
+                    prefs = prefs,
+                    resolvedCdnUrlRef = resolvedCdnUrlRef
                 )
             } catch (ce: CancellationException) {
+                runCatching { channel.force(false) }
                 coordinator.releaseSegment(segment, SegmentStatus.PAUSED)
                 throw ce
             } catch (e: LinkExpiredException) {
+                // If a pinned redirect CDN URL expired, retry once against the original source URL before failing
+                if (resolvedCdnUrlRef.getAndSet(null) != null && currentSourceUrl != activeSourceRef.get()) {
+                    coordinator.releaseSegment(segment, SegmentStatus.PENDING)
+                    continue
+                }
                 val switched = trySwitchToNextMirror(task, mirrorCandidates, mirrorIndex, activeSourceRef, prefs)
                 if (switched) {
+                    resolvedCdnUrlRef.set(null)
                     coordinator.releaseSegment(segment, SegmentStatus.PENDING)
                 } else {
                     coordinator.linkExpiredStatusCode = e.statusCode
@@ -734,27 +781,47 @@ class SlipstreamEngine(
                     )
                 )
                 // Attempt mirror failover if available on throttle
-                trySwitchToNextMirror(task, mirrorCandidates, mirrorIndex, activeSourceRef, prefs)
+                if (trySwitchToNextMirror(task, mirrorCandidates, mirrorIndex, activeSourceRef, prefs)) {
+                    resolvedCdnUrlRef.set(null)
+                }
 
                 if (workerSlotIndex >= updatedLimit.maxAllowedConnections) {
                     return
                 }
-                val waitMs = (updatedLimit.backoffUntil - System.currentTimeMillis()).coerceIn(1_000L, 20_000L)
-                delay(waitMs)
+                val baseWait = (updatedLimit.backoffUntil - System.currentTimeMillis()).coerceIn(1_000L, 20_000L)
+                val jitteredWait = (baseWait * (0.85 + kotlin.random.Random.nextDouble() * 0.35)).toLong()
+                delay(jitteredWait)
             } catch (e: IOException) {
+                // Separate clean watchdog socket recycles from real failure retries
+                val wasWatchdogRecycle = segment.watchdogCancelled.compareAndSet(true, false)
+                if (wasWatchdogRecycle) {
+                    val stalls = segment.consecutiveStalls.incrementAndGet()
+                    if (stalls <= MAX_CONSECUTIVE_STALLS) {
+                        coordinator.releaseSegment(segment, SegmentStatus.PENDING)
+                        delay(RetryBackoff.computeJitteredDelayMs(stalls.coerceAtMost(3), baseMs = 500L, maxMs = 4_000L))
+                        continue
+                    }
+                }
+
                 val retries = segment.retryCount.incrementAndGet()
                 val activeNow = activeWorkerCount.get()
                 if (retries <= MAX_SEGMENT_RETRIES) {
-                    if (activeNow > 2 && retries >= 2) {
+                    if (retries >= 2) {
+                        // Drop pinned CDN edge URL on repeated failures to re-resolve fresh edge
+                        resolvedCdnUrlRef.set(null)
+                    }
+                    if (activeNow > 2 && retries >= 3) {
                         val limit = hostLimitsGuard.recordThrottleEvent(currentHost, activeNow, 0)
                         coordinator.maxWorkers.set(limit.maxAllowedConnections)
                         _events.tryEmit(EngineEvent.HostThrottled(currentHost, limit.maxAllowedConnections, 0))
                     }
                     if (retries >= 2) {
-                        trySwitchToNextMirror(task, mirrorCandidates, mirrorIndex, activeSourceRef, prefs)
+                        if (trySwitchToNextMirror(task, mirrorCandidates, mirrorIndex, activeSourceRef, prefs)) {
+                            resolvedCdnUrlRef.set(null)
+                        }
                     }
                     coordinator.releaseSegment(segment, SegmentStatus.PENDING)
-                    delay((retries * 1_100L).coerceAtMost(5_000L))
+                    delay(RetryBackoff.computeJitteredDelayMs(retries))
                 } else {
                     coordinator.lastError = e.message ?: "Connection reset"
                     coordinator.releaseSegment(segment, SegmentStatus.FAILED)
@@ -800,7 +867,8 @@ class SlipstreamEngine(
         coordinator: SegmentCoordinator,
         channel: FileChannel,
         activeWorkerCount: AtomicInteger,
-        prefs: AppPreferences
+        prefs: AppPreferences,
+        resolvedCdnUrlRef: AtomicReference<String?>
     ) {
         val startOffset = segment.currentByte.get()
         val endOffset = segment.endByte.get()
@@ -839,7 +907,15 @@ class SlipstreamEngine(
             }
         }
 
-        val call = okHttpClient.newCall(reqBuilder.build())
+        // Use dedicated HTTP/1.1 multi-socket client for parallel ranged lanes to eliminate H2 single-TCP HoL stalls
+        val transferClient = if (prefs.multiSocketMode && isRangedRequest && coordinator.maxWorkers.get() > 1) {
+            multiSocketClient
+        } else {
+            okHttpClient
+        }
+
+        val call = transferClient.newCall(reqBuilder.build())
+        segment.watchdogCancelled.set(false)
         segment.activeCall.set(call)
         segment.lastProgressAtMs.set(System.currentTimeMillis())
 
@@ -853,6 +929,12 @@ class SlipstreamEngine(
             }
             if (!response.isSuccessful && code != 206) {
                 throw IOException("HTTP $code ${response.message}")
+            }
+
+            // Pin resolved final CDN URL after redirects so sibling lanes hit the same edge node
+            val finalResolvedUrl = response.request.url.toString()
+            if (finalResolvedUrl.isNotBlank() && finalResolvedUrl != sourceUrl) {
+                resolvedCdnUrlRef.compareAndSet(null, finalResolvedUrl)
             }
 
             // Capture HTTP/2 or HTTP/1.1 protocol if not previously probed
@@ -869,6 +951,14 @@ class SlipstreamEngine(
             if (isRangedRequest && code == 200 && (startOffset > 0L || coordinator.segmentCount() > 1)) {
                 coordinator.needsSingleStreamRestart = true
                 return
+            }
+
+            // Strict Content-Range validation on 206 responses to prevent shifted byte-offset corruption
+            if (isRangedRequest && code == 206) {
+                val contentRange = response.header("Content-Range")
+                if (!ContentRangeValidator.isStartOffsetValid(contentRange, startOffset)) {
+                    throw IOException("Server returned mismatched Content-Range ($contentRange) for offset $startOffset")
+                }
             }
 
             val body = response.body ?: throw IOException("Empty response body")
@@ -942,6 +1032,14 @@ class SlipstreamEngine(
 
                     if (allowed > 0) {
                         segment.bytesSinceLastSample.addAndGet(allowed.toLong())
+                        // Reset failure & stall counters once this lane makes solid forward progress (>= 1 MB)
+                        val progressed = segment.progressSinceRetryReset.addAndGet(allowed.toLong())
+                        if (progressed >= RETRY_RESET_PROGRESS_BYTES) {
+                            segment.progressSinceRetryReset.set(0L)
+                            segment.retryCount.set(0)
+                            segment.consecutiveStalls.set(0)
+                        }
+
                         var copied = 0
                         while (copied < allowed) {
                             val spaceLeft = writeBatch.size - batchLen
@@ -1012,8 +1110,10 @@ class SlipstreamEngine(
                 customHeaders = safeHeaders
             )
 
-            okHttpClient.newCall(reqBuilder.build()).execute().use { response ->
+            val client = if (prefs.multiSocketMode) multiSocketClient else okHttpClient
+            client.newCall(reqBuilder.build()).execute().use { response ->
                 if (response.code != 206) return
+                if (!ContentRangeValidator.isStartOffsetValid(response.header("Content-Range"), startOffset)) return
                 val bytes = response.body?.bytes() ?: return
                 val expectedLen = (endOffset - startOffset + 1L).toInt()
                 if (bytes.size < expectedLen || segment.status == SegmentStatus.COMPLETED) return
@@ -1071,8 +1171,11 @@ class SlipstreamEngine(
 
     companion object {
         private const val IO_READ_CHUNK_SIZE = 32 * 1024
-        private const val MAX_SEGMENT_RETRIES = 4
+        private const val MAX_SEGMENT_RETRIES = 6
+        private const val MAX_CONSECUTIVE_STALLS = 8
+        private const val RETRY_RESET_PROGRESS_BYTES = 1024L * 1024L // Reset retries after 1 MB progress
         private const val RAMP_UP_STEP_MS = 350L
         private const val STALL_TIMEOUT_MS = 12_000L
+        private const val AIMD_MIN_SPEED_BYTES = 512L * 1024L
     }
 }

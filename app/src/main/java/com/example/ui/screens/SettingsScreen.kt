@@ -87,6 +87,8 @@ fun SettingsScreen(
     onUserAgentProfileChange: (UserAgentProfile) -> Unit,
     onScheduleEnabledChange: (Boolean) -> Unit,
     onScheduleWindowChange: (Int, Int) -> Unit,
+    onMultiSocketModeChange: (Boolean) -> Unit,
+    onAdaptiveLaneAimdChange: (Boolean) -> Unit,
     onResetHostLimit: (String) -> Unit,
     onClearAllHostLimits: () -> Unit,
     modifier: Modifier = Modifier
@@ -345,6 +347,22 @@ fun SettingsScreen(
                     subtitle = "Step throttled domains back up after healthy completions",
                     checked = preferences.autoRecoverHostLimits,
                     onCheckedChange = onAutoRecoverHostLimitsChange
+                )
+                MinimalHairlineDivider()
+                MinimalSettingToggle(
+                    title = "Multi-Socket Lane Isolation",
+                    subtitle = "Dedicated HTTP/1.1 TCP socket per lane to prevent single-packet stalls",
+                    checked = preferences.multiSocketMode,
+                    onCheckedChange = onMultiSocketModeChange,
+                    testTag = "toggle_multi_socket"
+                )
+                MinimalHairlineDivider()
+                MinimalSettingToggle(
+                    title = "Throughput-Guided Lane Tuning",
+                    subtitle = "Stop opening extra lanes once bandwidth saturates to eliminate jitter",
+                    checked = preferences.adaptiveLaneAimd,
+                    onCheckedChange = onAdaptiveLaneAimdChange,
+                    testTag = "toggle_aimd_tuning"
                 )
             }
         }

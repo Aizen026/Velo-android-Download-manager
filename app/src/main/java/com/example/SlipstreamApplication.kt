@@ -6,6 +6,7 @@ import com.example.data.prefs.PreferencesRepository
 import com.example.data.repository.DownloadRepository
 import com.example.engine.HostLimitsGuard
 import com.example.engine.HttpProbeClient
+import com.example.engine.ResilientDns
 import com.example.engine.SlipstreamEngine
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -22,18 +23,44 @@ class AppContainer(application: Application) {
     val downloadRepository: DownloadRepository = DownloadRepository(database.downloadDao())
     val preferencesRepository: PreferencesRepository = PreferencesRepository(application)
 
+    /** Primary HTTP/2 + HTTP/1.1 client used for fast probes and optional multiplexed transfers. */
     val okHttpClient: OkHttpClient = OkHttpClient.Builder()
+        .dns(ResilientDns)
         .protocols(listOf(Protocol.HTTP_2, Protocol.HTTP_1_1))
         .dispatcher(
             Dispatcher().apply {
                 maxRequests = 64
-                maxRequestsPerHost = 16
+                maxRequestsPerHost = 24
             }
         )
         .connectionPool(ConnectionPool(32, 5, TimeUnit.MINUTES))
         .retryOnConnectionFailure(true)
-        .connectTimeout(20, TimeUnit.SECONDS)
-        .readTimeout(25, TimeUnit.SECONDS)
+        .pingInterval(20, TimeUnit.SECONDS)
+        .connectTimeout(18, TimeUnit.SECONDS)
+        .readTimeout(22, TimeUnit.SECONDS)
+        .writeTimeout(22, TimeUnit.SECONDS)
+        .followRedirects(true)
+        .followSslRedirects(true)
+        .build()
+
+    /**
+     * Dedicated HTTP/1.1 multi-socket transfer client so each parallel lane owns an independent
+     * TCP socket, eliminating single-socket HTTP/2 head-of-line blocking under mobile packet loss.
+     */
+    val multiSocketTransferClient: OkHttpClient = OkHttpClient.Builder()
+        .dns(ResilientDns)
+        .protocols(listOf(Protocol.HTTP_1_1))
+        .dispatcher(
+            Dispatcher().apply {
+                maxRequests = 96
+                maxRequestsPerHost = 32
+            }
+        )
+        .connectionPool(ConnectionPool(48, 5, TimeUnit.MINUTES))
+        .retryOnConnectionFailure(true)
+        .connectTimeout(15, TimeUnit.SECONDS)
+        .readTimeout(20, TimeUnit.SECONDS)
+        .writeTimeout(20, TimeUnit.SECONDS)
         .followRedirects(true)
         .followSslRedirects(true)
         .build()
@@ -43,6 +70,7 @@ class AppContainer(application: Application) {
     val downloadEngine: SlipstreamEngine = SlipstreamEngine(
         context = application,
         okHttpClient = okHttpClient,
+        multiSocketClient = multiSocketTransferClient,
         probeClient = probeClient,
         repository = downloadRepository,
         hostLimitsGuard = hostLimitsGuard,

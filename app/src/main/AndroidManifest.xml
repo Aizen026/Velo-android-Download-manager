@@ -4,6 +4,7 @@
 
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
@@ -39,29 +40,56 @@
                 <data android:mimeType="text/plain" />
             </intent-filter>
 
-            <!-- Direct downloadable link URL Intent Capture -->
+            <!-- External Download Manager Intent Capture (Firefox, Kiwi, Samsung Internet, etc.) -->
+            <!-- Matches ACTION_VIEW intents carrying an explicit MIME type (file downloads) without intercepting normal webpage links -->
             <intent-filter>
                 <action android:name="android.intent.action.VIEW" />
                 <category android:name="android.intent.category.DEFAULT" />
                 <category android:name="android.intent.category.BROWSABLE" />
                 <data android:scheme="http" />
                 <data android:scheme="https" />
+                <data android:mimeType="*/*" />
+            </intent-filter>
+
+            <!-- Direct downloadable link URL Intent Capture (when sender omits MIME type) -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="http" />
+                <data android:scheme="https" />
+                <data android:host="*" />
                 <data android:pathPattern=".*\\.zip" />
                 <data android:pathPattern=".*\\.rar" />
                 <data android:pathPattern=".*\\.7z" />
                 <data android:pathPattern=".*\\.tar" />
                 <data android:pathPattern=".*\\.gz" />
+                <data android:pathPattern=".*\\.xz" />
+                <data android:pathPattern=".*\\.bz2" />
                 <data android:pathPattern=".*\\.pdf" />
                 <data android:pathPattern=".*\\.mp4" />
                 <data android:pathPattern=".*\\.mkv" />
                 <data android:pathPattern=".*\\.webm" />
+                <data android:pathPattern=".*\\.mov" />
+                <data android:pathPattern=".*\\.avi" />
                 <data android:pathPattern=".*\\.mp3" />
                 <data android:pathPattern=".*\\.flac" />
+                <data android:pathPattern=".*\\.m4a" />
+                <data android:pathPattern=".*\\.ogg" />
+                <data android:pathPattern=".*\\.wav" />
                 <data android:pathPattern=".*\\.iso" />
+                <data android:pathPattern=".*\\.img" />
                 <data android:pathPattern=".*\\.bin" />
                 <data android:pathPattern=".*\\.apk" />
+                <data android:pathPattern=".*\\.xapk" />
+                <data android:pathPattern=".*\\.apkm" />
+                <data android:pathPattern=".*\\.obb" />
+                <data android:pathPattern=".*\\.exe" />
+                <data android:pathPattern=".*\\.msi" />
+                <data android:pathPattern=".*\\.deb" />
                 <data android:pathPattern=".*\\.epub" />
                 <data android:pathPattern=".*\\.dmg" />
+                <data android:pathPattern=".*\\.torrent" />
             </intent-filter>
         </activity>
 

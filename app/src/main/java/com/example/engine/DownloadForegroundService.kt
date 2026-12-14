@@ -8,13 +8,15 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.IBinder
+import android.os.PowerManager
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import com.example.MainActivity
-import com.example.SlipstreamApplication
 import com.example.R
+import com.example.SlipstreamApplication
 import com.example.data.model.Formatters
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -28,6 +30,8 @@ class DownloadForegroundService : Service() {
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var telemetryObserverJob: Job? = null
+    private var cpuWakeLock: PowerManager.WakeLock? = null
+    private var wifiLock: WifiManager.WifiLock? = null
 
     override fun onCreate() {
         super.onCreate()
@@ -64,8 +68,58 @@ class DownloadForegroundService : Service() {
             startForeground(NOTIFICATION_ID, initialNotification)
         }
 
+        acquireTransferLocks()
         observeTelemetry(app)
         return START_NOT_STICKY
+    }
+
+    @Suppress("DEPRECATION")
+    private fun acquireTransferLocks() {
+        runCatching {
+            if (cpuWakeLock == null) {
+                val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
+                cpuWakeLock = pm?.newWakeLock(
+                    PowerManager.PARTIAL_WAKE_LOCK,
+                    "Velo::ActiveDownloadWakeLock"
+                )?.apply {
+                    setReferenceCounted(false)
+                }
+            }
+            if (cpuWakeLock?.isHeld == false) {
+                // Re-acquired safely while transfers stay active; 60-minute safety cap prevents runaway battery drain
+                cpuWakeLock?.acquire(60L * 60L * 1000L)
+            }
+        }
+
+        runCatching {
+            if (wifiLock == null) {
+                val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+                val lockMode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+                } else {
+                    WifiManager.WIFI_MODE_FULL_HIGH_PERF
+                }
+                wifiLock = wm?.createWifiLock(lockMode, "Velo::ActiveDownloadWifiLock")?.apply {
+                    setReferenceCounted(false)
+                }
+            }
+            if (wifiLock?.isHeld == false) {
+                wifiLock?.acquire()
+            }
+        }
+    }
+
+    private fun releaseTransferLocks() {
+        runCatching {
+            if (cpuWakeLock?.isHeld == true) {
+                cpuWakeLock?.release()
+            }
+        }
+        runCatching {
+            if (wifiLock?.isHeld == true) {
+                wifiLock?.release()
+            }
+        }
     }
 
     private fun observeTelemetry(app: SlipstreamApplication) {
@@ -78,6 +132,7 @@ class DownloadForegroundService : Service() {
                     stopSelfCleanly()
                     return@collectLatest
                 }
+                acquireTransferLocks()
                 val activeCount = map.size.coerceAtLeast(app.container.downloadEngine.activeTaskCount)
                 val totalSpeed = map.values.sumOf { it.speedBytesPerSec }
                 val knownTotal = map.values.filter { it.totalBytes > 0L }.sumOf { it.totalBytes }
@@ -163,11 +218,13 @@ class DownloadForegroundService : Service() {
     private fun stopSelfCleanly() {
         telemetryObserverJob?.cancel()
         telemetryObserverJob = null
+        releaseTransferLocks()
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
     }
 
     override fun onDestroy() {
+        releaseTransferLocks()
         serviceScope.cancel()
         super.onDestroy()
     }

@@ -12,6 +12,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import java.util.Calendar
+import java.util.concurrent.atomic.AtomicReference
 
 data class DeviceEnvironmentState(
     val isConnected: Boolean = true,
@@ -24,22 +25,44 @@ data class DeviceEnvironmentState(
 )
 
 /**
- * Live Android network, battery/charging, storage, and off-peak schedule monitor.
+ * Live Android network, battery/charging, storage, and off-peak schedule monitor
+ * with explicit network handoff detection (Wi-Fi <-> 5G / reconnect) for socket eviction.
  */
 class NetworkPowerMonitor(
     private val context: Context,
-    private val onEnvironmentChanged: (DeviceEnvironmentState) -> Unit
+    private val onEnvironmentChanged: (DeviceEnvironmentState) -> Unit,
+    private val onNetworkHandoff: () -> Unit = {}
 ) {
     private val connectivityManager =
         context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+
+    private val lastActiveNetwork = AtomicReference<Network?>(connectivityManager?.activeNetwork)
 
     private val _state = MutableStateFlow(readCurrentSnapshot())
     val state: StateFlow<DeviceEnvironmentState> = _state.asStateFlow()
 
     private val networkCallback = object : ConnectivityManager.NetworkCallback() {
-        override fun onAvailable(network: Network) { refresh() }
-        override fun onLost(network: Network) { refresh() }
-        override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) { refresh() }
+        override fun onAvailable(network: Network) {
+            val prev = lastActiveNetwork.getAndSet(network)
+            if (prev != null && prev != network) {
+                onNetworkHandoff()
+            }
+            refresh()
+        }
+
+        override fun onLost(network: Network) {
+            lastActiveNetwork.compareAndSet(network, null)
+            onNetworkHandoff()
+            refresh()
+        }
+
+        override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
+            val prev = lastActiveNetwork.getAndSet(network)
+            if (prev != null && prev != network) {
+                onNetworkHandoff()
+            }
+            refresh()
+        }
     }
 
     init {
@@ -52,10 +75,13 @@ class NetworkPowerMonitor(
         val snapshot = readCurrentSnapshot()
         val prev = _state.value
         _state.value = snapshot
-        if (prev.isConnected != snapshot.isConnected ||
+        val transportChanged = prev.isConnected != snapshot.isConnected ||
             prev.isUnmeteredWifi != snapshot.isUnmeteredWifi ||
-            prev.isCharging != snapshot.isCharging
-        ) {
+            prev.networkLabel != snapshot.networkLabel
+        if (transportChanged) {
+            onNetworkHandoff()
+        }
+        if (transportChanged || prev.isCharging != snapshot.isCharging) {
             onEnvironmentChanged(snapshot)
         }
         return snapshot

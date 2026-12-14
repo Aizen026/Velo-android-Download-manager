@@ -104,4 +104,20 @@ object StorageExporter {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
     }
+
+    /**
+     * Safely deletes a completed exported file (MediaStore content:// URI or file:// path)
+     * when the user explicitly chooses to remove both the download entry and its downloaded file.
+     */
+    fun deleteExportedFile(context: Context, uriString: String?): Boolean {
+        if (uriString.isNullOrBlank()) return false
+        return runCatching {
+            val uri = Uri.parse(uriString)
+            when (uri.scheme?.lowercase()) {
+                "content" -> context.contentResolver.delete(uri, null, null) > 0
+                "file" -> uri.path?.let { File(it).delete() } ?: false
+                else -> File(uriString).delete()
+            }
+        }.getOrDefault(false)
+    }
 }

@@ -12,14 +12,22 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Download
@@ -28,6 +36,10 @@ import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.outlined.Download
 import androidx.compose.material.icons.outlined.Language
 import androidx.compose.material.icons.outlined.Settings
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -41,6 +53,7 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -48,15 +61,21 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.data.model.DownloadStatus
+import com.example.data.model.DownloadTaskEntity
+import com.example.data.model.Formatters
 import com.example.engine.StorageExporter
 import com.example.ui.components.SlipstreamBackdrop
 import com.example.ui.screens.DownloadsScreen
@@ -107,6 +126,8 @@ class MainActivity : ComponentActivity() {
 
     private fun handleIncomingIntent(intent: Intent?) {
         if (intent == null) return
+        val extractedHeaders = extractBrowserHeadersFromIntent(intent)
+        val suggestedName = extractSuggestedFileName(intent)
         when (intent.action) {
             Intent.ACTION_SEND -> {
                 val sharedText = intent.getStringExtra(Intent.EXTRA_TEXT)
@@ -115,21 +136,67 @@ class MainActivity : ComponentActivity() {
                     viewModel.openAddSheet(
                         prefillUrl = extractedUrl,
                         sourceLabel = "Android Share-Sheet",
-                        autoProbe = true
+                        autoProbe = true,
+                        prefillHeaders = extractedHeaders,
+                        prefillFileName = suggestedName
                     )
                 }
             }
             Intent.ACTION_VIEW -> {
-                val url = intent.dataString
-                if (!url.isNullOrBlank() && (url.startsWith("http://") || url.startsWith("https://"))) {
+                val url = intent.dataString ?: extractFirstUrl(intent.getStringExtra(Intent.EXTRA_TEXT))
+                if (!url.isNullOrBlank() && (url.startsWith("http://", ignoreCase = true) || url.startsWith("https://", ignoreCase = true))) {
+                    val mime = intent.type?.takeIf { it.isNotBlank() && it != "*/*" }
+                    val source = if (mime != null) "External Downloader ($mime)" else "External Download Link"
                     viewModel.openAddSheet(
                         prefillUrl = url,
-                        sourceLabel = "URL Intent",
-                        autoProbe = true
+                        sourceLabel = source,
+                        autoProbe = true,
+                        prefillHeaders = extractedHeaders,
+                        prefillFileName = suggestedName
                     )
                 }
             }
         }
+    }
+
+    private fun extractSuggestedFileName(intent: Intent): String {
+        val candidates = listOf(
+            intent.getStringExtra("filename"),
+            intent.getStringExtra("extra_filename"),
+            intent.getStringExtra(Intent.EXTRA_TITLE)
+        )
+        return candidates.firstOrNull { !it.isNullOrBlank() && !it.startsWith("http", ignoreCase = true) }
+            ?.trim()
+            .orEmpty()
+    }
+
+    private fun extractBrowserHeadersFromIntent(intent: Intent): String {
+        val lines = linkedMapOf<String, String>()
+        // Standard Android browser headers bundle (used by Firefox / Chromium / external download handoffs)
+        @Suppress("DEPRECATION")
+        val headersBundle = intent.getBundleExtra("com.android.browser.headers")
+        if (headersBundle != null) {
+            for (key in headersBundle.keySet()) {
+                val value = headersBundle.getString(key)?.trim()
+                if (!value.isNullOrBlank()) {
+                    lines[key] = value
+                }
+            }
+        }
+        // Direct string extras used by 1DM / ADM / browser integrations
+        listOf(
+            "Cookie" to listOf("Cookie", "cookie", "cookies"),
+            "Referer" to listOf("Referer", "referer", "referrer", Intent.EXTRA_REFERRER_NAME),
+            "User-Agent" to listOf("User-Agent", "user-agent", "useragent", "UserAgent")
+        ).forEach { (headerName, keys) ->
+            if (!lines.containsKey(headerName)) {
+                val v = keys.firstNotNullOfOrNull { k -> intent.getStringExtra(k)?.takeIf { it.isNotBlank() } }
+                if (!v.isNullOrBlank()) {
+                    lines[headerName] = v.trim()
+                }
+            }
+        }
+        return lines.entries.joinToString("\n") { (k, v) -> "$k: $v" }
     }
 
     private fun extractFirstUrl(text: String?): String? {
@@ -158,6 +225,11 @@ private fun SlipstreamAppRoot(viewModel: SlipstreamViewModel) {
     val selectedInspectorTaskId by viewModel.selectedInspectorTaskId.collectAsStateWithLifecycle()
 
     var currentTab by rememberSaveable { mutableStateOf(AppTab.DOWNLOADS) }
+    var pendingDeleteTask by remember { mutableStateOf<DownloadTaskEntity?>(null) }
+
+    val requestDeleteTask: (Long) -> Unit = { taskId ->
+        pendingDeleteTask = allTasks.firstOrNull { it.task.id == taskId }?.task
+    }
 
     val notificationPermLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission(),
@@ -321,7 +393,7 @@ private fun SlipstreamAppRoot(viewModel: SlipstreamViewModel) {
                                     onBack = { viewModel.selectInspectorTask(null) },
                                     onPause = { viewModel.pauseTask(selectedTask.task.id) },
                                     onResume = { viewModel.startOrResumeTask(selectedTask.task.id) },
-                                    onDelete = { viewModel.deleteTask(selectedTask.task.id) },
+                                    onDelete = { requestDeleteTask(selectedTask.task.id) },
                                     onSetPriority = { viewModel.setTaskPriority(selectedTask.task.id, it) },
                                     onRefreshUrl = { viewModel.refreshExpiredUrl(selectedTask.task.id, it) },
                                     onUpdateMirrors = { viewModel.updateTaskMirrors(selectedTask.task.id, it) },
@@ -363,7 +435,7 @@ private fun SlipstreamAppRoot(viewModel: SlipstreamViewModel) {
                                     onResumeTask = viewModel::startOrResumeTask,
                                     onPauseAll = viewModel::pauseAllActive,
                                     onResumeAll = viewModel::resumeAllPaused,
-                                    onDeleteTask = viewModel::deleteTask,
+                                    onDeleteTask = requestDeleteTask,
                                     onSetPriority = viewModel::setTaskPriority,
                                     onRefreshUrl = viewModel::refreshExpiredUrl,
                                     onUpdateMirrors = viewModel::updateTaskMirrors,
@@ -413,6 +485,8 @@ private fun SlipstreamAppRoot(viewModel: SlipstreamViewModel) {
                                     onUserAgentProfileChange = viewModel::setUserAgentProfile,
                                     onScheduleEnabledChange = viewModel::setScheduleEnabled,
                                     onScheduleWindowChange = viewModel::setScheduleWindow,
+                                    onMultiSocketModeChange = viewModel::setMultiSocketMode,
+                                    onAdaptiveLaneAimdChange = viewModel::setAdaptiveLaneAimd,
                                     onResetHostLimit = viewModel::resetHostLimit,
                                     onClearAllHostLimits = viewModel::clearAllHostLimits
                                 )
@@ -437,6 +511,122 @@ private fun SlipstreamAppRoot(viewModel: SlipstreamViewModel) {
                     onStartDownload = viewModel::enqueueFromSheet
                 )
             }
+
+            val taskToRemove = pendingDeleteTask
+            if (taskToRemove != null) {
+                RemoveDownloadDialog(
+                    task = taskToRemove,
+                    onDismiss = { pendingDeleteTask = null },
+                    onConfirmRemove = { deleteLocalFile ->
+                        viewModel.deleteTask(taskToRemove.id, deleteFileFromDevice = deleteLocalFile)
+                        pendingDeleteTask = null
+                    }
+                )
+            }
         }
     }
+}
+
+@Composable
+private fun RemoveDownloadDialog(
+    task: DownloadTaskEntity,
+    onDismiss: () -> Unit,
+    onConfirmRemove: (deleteFileFromDevice: Boolean) -> Unit
+) {
+    val hasExportedFile = !task.exportedUri.isNullOrBlank()
+    val hasPartialOrLocalFile = hasExportedFile || task.stagingPath.isNotBlank() || task.downloadedBytes > 0L
+    var alsoDeleteFile by remember(task.id) { mutableStateOf(false) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = {
+            Text(
+                text = "Remove Download?",
+                style = MaterialTheme.typography.titleLarge
+            )
+        },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                Text(
+                    text = task.fileName,
+                    style = MaterialTheme.typography.titleSmall,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
+                )
+                val statusHint = if (task.statusEnum == DownloadStatus.COMPLETED && task.totalBytes > 0L) {
+                    "Completed · ${Formatters.formatBytes(task.totalBytes)}"
+                } else if (task.downloadedBytes > 0L) {
+                    "${Formatters.formatBytes(task.downloadedBytes)} downloaded so far"
+                } else {
+                    "Queued / not started yet"
+                }
+                Text(
+                    text = "Remove this download link from Velo ($statusHint).",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+
+                if (hasPartialOrLocalFile) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(12.dp))
+                            .clickable { alsoDeleteFile = !alsoDeleteFile }
+                            .padding(vertical = 8.dp, horizontal = 4.dp)
+                            .testTag("delete_file_checkbox_row"),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Checkbox(
+                            checked = alsoDeleteFile,
+                            onCheckedChange = { alsoDeleteFile = it },
+                            modifier = Modifier.testTag("delete_file_checkbox")
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Also delete downloaded file from device",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                            Spacer(Modifier.height(2.dp))
+                            Text(
+                                text = if (hasExportedFile) {
+                                    "Permanently removes file from Downloads/Velo"
+                                } else {
+                                    "Removes partial downloaded data from storage"
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = { onConfirmRemove(alsoDeleteFile) },
+                colors = if (alsoDeleteFile) {
+                    ButtonDefaults.buttonColors(
+                        containerColor = MaterialTheme.colorScheme.error,
+                        contentColor = MaterialTheme.colorScheme.onError
+                    )
+                } else {
+                    ButtonDefaults.buttonColors()
+                },
+                modifier = Modifier.testTag("confirm_remove_download_button")
+            ) {
+                Text(if (alsoDeleteFile) "Remove & Delete File" else "Remove Link")
+            }
+        },
+        dismissButton = {
+            TextButton(
+                onClick = onDismiss,
+                modifier = Modifier.testTag("cancel_remove_download_button")
+            ) {
+                Text("Cancel")
+            }
+        }
+    )
 }

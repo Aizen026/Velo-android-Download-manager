@@ -34,7 +34,9 @@ data class AppPreferences(
     val userAgentProfile: UserAgentProfile = UserAgentProfile.CHROME_MOBILE,
     val scheduleEnabled: Boolean = false,
     val scheduleStartHour: Int = 23,
-    val scheduleEndHour: Int = 7
+    val scheduleEndHour: Int = 7,
+    val multiSocketMode: Boolean = true,
+    val adaptiveLaneAimd: Boolean = true
 )
 
 class PreferencesRepository(private val context: Context) {
@@ -58,6 +60,8 @@ class PreferencesRepository(private val context: Context) {
         val SCHEDULE_ENABLED = booleanPreferencesKey("schedule_enabled")
         val SCHEDULE_START_HOUR = intPreferencesKey("schedule_start_hour")
         val SCHEDULE_END_HOUR = intPreferencesKey("schedule_end_hour")
+        val MULTI_SOCKET_MODE = booleanPreferencesKey("multi_socket_mode")
+        val ADAPTIVE_LANE_AIMD = booleanPreferencesKey("adaptive_lane_aimd")
     }
 
     val preferencesFlow: Flow<AppPreferences> = context.slipstreamDataStore.data.map { prefs ->
@@ -81,7 +85,9 @@ class PreferencesRepository(private val context: Context) {
             userAgentProfile = UserAgentProfile.fromKey(prefs[Keys.USER_AGENT_PROFILE]),
             scheduleEnabled = prefs[Keys.SCHEDULE_ENABLED] ?: false,
             scheduleStartHour = (prefs[Keys.SCHEDULE_START_HOUR] ?: 23).coerceIn(0, 23),
-            scheduleEndHour = (prefs[Keys.SCHEDULE_END_HOUR] ?: 7).coerceIn(0, 23)
+            scheduleEndHour = (prefs[Keys.SCHEDULE_END_HOUR] ?: 7).coerceIn(0, 23),
+            multiSocketMode = prefs[Keys.MULTI_SOCKET_MODE] ?: true,
+            adaptiveLaneAimd = prefs[Keys.ADAPTIVE_LANE_AIMD] ?: true
         )
     }
 
@@ -154,5 +160,13 @@ class PreferencesRepository(private val context: Context) {
             it[Keys.SCHEDULE_START_HOUR] = startHour.coerceIn(0, 23)
             it[Keys.SCHEDULE_END_HOUR] = endHour.coerceIn(0, 23)
         }
+    }
+
+    suspend fun setMultiSocketMode(enabled: Boolean) {
+        context.slipstreamDataStore.edit { it[Keys.MULTI_SOCKET_MODE] = enabled }
+    }
+
+    suspend fun setAdaptiveLaneAimd(enabled: Boolean) {
+        context.slipstreamDataStore.edit { it[Keys.ADAPTIVE_LANE_AIMD] = enabled }
     }
 }

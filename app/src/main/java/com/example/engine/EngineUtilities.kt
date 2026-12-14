@@ -291,3 +291,45 @@ object ChecksumVerifier {
 
     private fun ByteArray.toHex(): String = joinToString("") { "%02x".format(it) }
 }
+
+/**
+ * IPv4-preferred resilient DNS resolver to avoid 15-20s stalls on broken mobile IPv6 routes
+ * while preserving full IPv6 fallback when no IPv4 A records exist.
+ */
+object ResilientDns : okhttp3.Dns {
+    override fun lookup(hostname: String): List<java.net.InetAddress> {
+        val addresses = okhttp3.Dns.SYSTEM.lookup(hostname)
+        if (addresses.size <= 1) return addresses
+        val ipv4 = addresses.filterIsInstance<java.net.Inet4Address>()
+        val ipv6 = addresses.filterIsInstance<java.net.Inet6Address>()
+        return if (ipv4.isNotEmpty()) ipv4 + ipv6 else addresses
+    }
+}
+
+/**
+ * Validates HTTP `Content-Range: bytes <start>-<end>/<total>` headers on 206 Partial Content
+ * responses so shifted or truncated proxy/CDN ranges never corrupt byte offsets.
+ */
+object ContentRangeValidator {
+    private val REGEX = Regex("""bytes\s+(\d+)-(\d+)/(\d+|\*)""", RegexOption.IGNORE_CASE)
+
+    fun isStartOffsetValid(contentRangeHeader: String?, expectedStart: Long): Boolean {
+        if (contentRangeHeader.isNullOrBlank()) return true
+        val match = REGEX.find(contentRangeHeader.trim()) ?: return true
+        val actualStart = match.groupValues[1].toLongOrNull() ?: return true
+        return actualStart == expectedStart
+    }
+}
+
+/**
+ * Jittered exponential backoff (±30% jitter) to prevent thundering-herd reconnect storms
+ * when multiple parallel lanes hit a brief network blip at the same time.
+ */
+object RetryBackoff {
+    fun computeJitteredDelayMs(attempt: Int, baseMs: Long = 900L, maxMs: Long = 16_000L): Long {
+        val exp = (baseMs shl (attempt - 1).coerceIn(0, 5)).coerceAtMost(maxMs)
+        val jitterFactor = 0.70 + (kotlin.random.Random.nextDouble() * 0.60)
+        return (exp * jitterFactor).toLong().coerceIn(300L, maxMs)
+    }
+}
+

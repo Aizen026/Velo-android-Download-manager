@@ -224,13 +224,14 @@ class SlipstreamViewModel(application: Application) : AndroidViewModel(applicati
         prefillUrl: String = "",
         sourceLabel: String? = null,
         autoProbe: Boolean = false,
-        prefillHeaders: String = ""
+        prefillHeaders: String = "",
+        prefillFileName: String = ""
     ) {
         val defaultConn = preferences.value.defaultConnections
         _addSheetState.value = AddDownloadUiState(
             isVisible = true,
             urlInput = prefillUrl,
-            fileNameInput = "",
+            fileNameInput = prefillFileName,
             connections = defaultConn,
             priority = QueuePriority.NORMAL,
             customHeadersInput = prefillHeaders,
@@ -467,12 +468,14 @@ class SlipstreamViewModel(application: Application) : AndroidViewModel(applicati
         }
     }
 
-    fun deleteTask(taskId: Long) {
+    fun deleteTask(taskId: Long, deleteFileFromDevice: Boolean = false) {
         if (_selectedInspectorTaskId.value == taskId) {
             _selectedInspectorTaskId.value = null
         }
-        engine.deleteTask(taskId)
-        _snackbarMessages.tryEmit("Removed download")
+        engine.deleteTask(taskId, deleteLocalFile = deleteFileFromDevice)
+        _snackbarMessages.tryEmit(
+            if (deleteFileFromDevice) "Removed download and deleted file" else "Removed download link"
+        )
     }
 
     // Grabber Actions
@@ -549,6 +552,8 @@ class SlipstreamViewModel(application: Application) : AndroidViewModel(applicati
     fun setUserAgentProfile(profile: UserAgentProfile) { viewModelScope.launch { prefsRepo.setUserAgentProfile(profile) } }
     fun setScheduleEnabled(enabled: Boolean) { viewModelScope.launch { prefsRepo.setScheduleEnabled(enabled) } }
     fun setScheduleWindow(startHour: Int, endHour: Int) { viewModelScope.launch { prefsRepo.setScheduleWindow(startHour, endHour) } }
+    fun setMultiSocketMode(enabled: Boolean) { viewModelScope.launch { prefsRepo.setMultiSocketMode(enabled) } }
+    fun setAdaptiveLaneAimd(enabled: Boolean) { viewModelScope.launch { prefsRepo.setAdaptiveLaneAimd(enabled) } }
 
     fun resetHostLimit(host: String) {
         viewModelScope.launch {

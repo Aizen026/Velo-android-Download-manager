@@ -1,0 +1,6 @@
+{
+  "name": "Velo",
+  "description": "High-speed multi-lane Android download manager with dynamic work-stealing, direct-to-disk writes, live active and remaining time telemetry, adaptive HostLimits backoff, and a built-in WebView link grabber.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

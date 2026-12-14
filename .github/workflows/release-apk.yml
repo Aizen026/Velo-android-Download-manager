@@ -1,0 +1,273 @@
+name: Summarize & Release Latest APK
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag_name:
+        description: 'Release tag (e.g. v1.0.0). Leave empty to auto-generate from versionName.'
+        required: false
+        type: string
+      release_title:
+        description: 'Optional custom release title (defaults to "Velo <tag>").'
+        required: false
+        type: string
+      prerelease:
+        description: 'Mark as a pre-release'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-apk-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release-apk:
+    name: Summarize Changes & Publish APK Release
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout full git history
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Resolve release tag and version metadata
+        id: meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_TAG: ${{ inputs.tag_name }}
+          INPUT_TITLE: ${{ inputs.release_title }}
+          RUN_NUMBER: ${{ github.run_number }}
+        run: |
+          VERSION_NAME=$(grep -E 'versionName[[:space:]]*=' app/build.gradle.kts | head -n 1 | sed -E 's/.*"([^"]+)".*/\1/')
+          VERSION_CODE=$(grep -E 'versionCode[[:space:]]*=' app/build.gradle.kts | head -n 1 | sed -E 's/[^0-9]*([0-9]+).*/\1/')
+          VERSION_NAME="${VERSION_NAME:-1.0}"
+          VERSION_CODE="${VERSION_CODE:-1}"
+
+          if [ "$EVENT_NAME" = "push" ]; then
+            TAG_NAME="$REF_NAME"
+          elif [ -n "$INPUT_TAG" ]; then
+            TAG_NAME="$INPUT_TAG"
+          else
+            TAG_NAME="v${VERSION_NAME}-build.${RUN_NUMBER}"
+          fi
+
+          RELEASE_TITLE="${INPUT_TITLE:-Velo ${TAG_NAME}}"
+
+          echo "version_name=${VERSION_NAME}" >> "$GITHUB_OUTPUT"
+          echo "version_code=${VERSION_CODE}" >> "$GITHUB_OUTPUT"
+          echo "tag_name=${TAG_NAME}" >> "$GITHUB_OUTPUT"
+          echo "release_title=${RELEASE_TITLE}" >> "$GITHUB_OUTPUT"
+
+      - name: Build latest APK
+        id: build
+        env:
+          RELEASE_KEYSTORE_BASE64: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
+          STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+          TAG_NAME: ${{ steps.meta.outputs.tag_name }}
+        run: |
+          chmod +x gradlew
+          mkdir -p dist
+
+          if [ -n "$RELEASE_KEYSTORE_BASE64" ] && [ -n "$STORE_PASSWORD" ] && [ -n "$KEY_PASSWORD" ]; then
+            echo "Release signing secrets detected — building signed release APK."
+            printf '%s' "$RELEASE_KEYSTORE_BASE64" | base64 -d > my-upload-key.jks
+            export KEYSTORE_PATH="${GITHUB_WORKSPACE}/my-upload-key.jks"
+            ./gradlew :app:assembleRelease --stacktrace
+            rm -f my-upload-key.jks
+
+            BUILD_TYPE="release"
+            APK_SRC=$(find app/build/outputs/apk/release -maxdepth 2 -name "*.apk" | head -n 1)
+          else
+            echo "Release signing secrets not configured — building debug-signed APK."
+            if [ -f debug.keystore.base64 ]; then
+              base64 -d debug.keystore.base64 > debug.keystore
+            elif [ ! -f debug.keystore ]; then
+              keytool -genkeypair -v \
+                -keystore debug.keystore \
+                -storepass android \
+                -alias androiddebugkey \
+                -keypass android \
+                -keyalg RSA \
+                -keysize 2048 \
+                -validity 10000 \
+                -dname "CN=Android Debug,O=Android,C=US"
+            fi
+            ./gradlew :app:assembleDebug --stacktrace
+
+            BUILD_TYPE="debug"
+            APK_SRC=$(find app/build/outputs/apk/debug -maxdepth 2 -name "*.apk" | head -n 1)
+          fi
+
+          if [ -z "$APK_SRC" ] || [ ! -f "$APK_SRC" ]; then
+            echo "Error: Built APK not found." >&2
+            exit 1
+          fi
+
+          SAFE_TAG=$(printf '%s' "$TAG_NAME" | tr '/' '-')
+          APK_NAME="Velo-${SAFE_TAG}-${BUILD_TYPE}.apk"
+          cp "$APK_SRC" "dist/${APK_NAME}"
+          (cd dist && sha256sum "${APK_NAME}" > "${APK_NAME}.sha256")
+
+          APK_SIZE=$(du -h "dist/${APK_NAME}" | cut -f1)
+          APK_SHA256=$(cut -d' ' -f1 "dist/${APK_NAME}.sha256")
+
+          echo "build_type=${BUILD_TYPE}" >> "$GITHUB_OUTPUT"
+          echo "apk_name=${APK_NAME}" >> "$GITHUB_OUTPUT"
+          echo "apk_size=${APK_SIZE}" >> "$GITHUB_OUTPUT"
+          echo "apk_sha256=${APK_SHA256}" >> "$GITHUB_OUTPUT"
+
+      - name: Summarize changes since last release
+        id: summary
+        env:
+          TAG_NAME: ${{ steps.meta.outputs.tag_name }}
+          VERSION_NAME: ${{ steps.meta.outputs.version_name }}
+          VERSION_CODE: ${{ steps.meta.outputs.version_code }}
+          BUILD_TYPE: ${{ steps.build.outputs.build_type }}
+          APK_NAME: ${{ steps.build.outputs.apk_name }}
+          APK_SIZE: ${{ steps.build.outputs.apk_size }}
+          APK_SHA256: ${{ steps.build.outputs.apk_sha256 }}
+          REPO: ${{ github.repository }}
+          COMMIT_SHA: ${{ github.sha }}
+        run: |
+          PREV_TAG=$(git tag --sort=-creatordate | grep -vxF "$TAG_NAME" | head -n 1 || true)
+
+          if [ -n "$PREV_TAG" ]; then
+            RANGE="${PREV_TAG}..HEAD"
+            COMMIT_COUNT=$(git rev-list --count "$RANGE")
+            DIFF_STAT=$(git diff --shortstat "$PREV_TAG" HEAD || true)
+          else
+            RANGE="HEAD"
+            COMMIT_COUNT=$(git rev-list --count HEAD)
+            DIFF_STAT="Initial release (${COMMIT_COUNT} commits)"
+          fi
+
+          FEATURES=$(git log "$RANGE" --no-merges --pretty=format:"- %s (\`%h\`)" | grep -iE '^- (feat|add|new|implement|support|create|build)' || true)
+          FIXES=$(git log "$RANGE" --no-merges --pretty=format:"- %s (\`%h\`)" | grep -iE '^- (fix|bug|hotfix|patch|resolve|correct|contrast|crash)' || true)
+          ALL_COMMITS=$(git log "$RANGE" --no-merges --pretty=format:"- %s — %an (\`%h\`)" | head -n 40 || true)
+          CONTRIBUTORS=$(git log "$RANGE" --no-merges --pretty=format:"%an" | sort -u | paste -sd ", " - || true)
+
+          {
+            echo "## Release Summary"
+            echo ""
+            if [ -n "$PREV_TAG" ]; then
+              echo "This release packages the latest **Velo** Android APK with **${COMMIT_COUNT}** commit(s) since \`${PREV_TAG}\`."
+            else
+              echo "This release packages the latest **Velo** Android APK (**${COMMIT_COUNT}** commit(s) included)."
+            fi
+            if [ -n "$DIFF_STAT" ]; then
+              echo ""
+              echo "**Change footprint:** ${DIFF_STAT}"
+            fi
+            if [ -n "$CONTRIBUTORS" ]; then
+              echo "**Contributors:** ${CONTRIBUTORS}"
+            fi
+            echo ""
+
+            if [ -n "$FEATURES" ]; then
+              echo "### Highlights & Features"
+              echo "$FEATURES"
+              echo ""
+            fi
+
+            if [ -n "$FIXES" ]; then
+              echo "### Fixes & Polish"
+              echo "$FIXES"
+              echo ""
+            fi
+
+            echo "### Commit Log"
+            if [ -n "$ALL_COMMITS" ]; then
+              echo "$ALL_COMMITS"
+            else
+              echo "- Maintenance update (\`${COMMIT_SHA:0:7}\`)"
+            fi
+            echo ""
+
+            echo "### APK Details"
+            echo ""
+            echo "| Property | Value |"
+            echo "| --- | --- |"
+            echo "| File | \`${APK_NAME}\` |"
+            echo "| Build Type | \`${BUILD_TYPE}\` |"
+            echo "| App Version | \`${VERSION_NAME}\` (code \`${VERSION_CODE}\`) |"
+            echo "| File Size | ${APK_SIZE} |"
+            echo "| Commit | \`${COMMIT_SHA:0:7}\` |"
+            echo "| SHA-256 | \`${APK_SHA256}\` |"
+
+            if [ "$BUILD_TYPE" = "debug" ]; then
+              echo ""
+              echo "> **Note:** Signed with the project debug keystore. To sign releases with a production upload key, add \`RELEASE_KEYSTORE_BASE64\`, \`STORE_PASSWORD\`, and \`KEY_PASSWORD\` in **Settings → Secrets and variables → Actions**."
+            fi
+
+            if [ -n "$PREV_TAG" ]; then
+              echo ""
+              echo "**Full Changelog:** https://github.com/${REPO}/compare/${PREV_TAG}...${TAG_NAME}"
+            fi
+          } > dist/release-notes.md
+
+          cat dist/release-notes.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Create or update GitHub Release
+        id: release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG_NAME: ${{ steps.meta.outputs.tag_name }}
+          RELEASE_TITLE: ${{ steps.meta.outputs.release_title }}
+          PRERELEASE: ${{ inputs.prerelease || false }}
+          APK_NAME: ${{ steps.build.outputs.apk_name }}
+          COMMIT_SHA: ${{ github.sha }}
+        run: |
+          PRERELEASE_FLAG=""
+          if [ "$PRERELEASE" = "true" ]; then
+            PRERELEASE_FLAG="--prerelease"
+          fi
+
+          if gh release view "$TAG_NAME" >/dev/null 2>&1; then
+            gh release edit "$TAG_NAME" \
+              --title "$RELEASE_TITLE" \
+              --notes-file dist/release-notes.md
+            gh release upload "$TAG_NAME" \
+              "dist/${APK_NAME}" \
+              "dist/${APK_NAME}.sha256" \
+              --clobber
+          else
+            gh release create "$TAG_NAME" \
+              "dist/${APK_NAME}" \
+              "dist/${APK_NAME}.sha256" \
+              --target "$COMMIT_SHA" \
+              --title "$RELEASE_TITLE" \
+              --notes-file dist/release-notes.md \
+              $PRERELEASE_FLAG
+          fi
+
+      - name: Upload release APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Velo-Release-${{ steps.meta.outputs.tag_name }}
+          path: |
+            dist/*.apk
+            dist/*.apk.sha256
+            dist/release-notes.md
+          retention-days: 90

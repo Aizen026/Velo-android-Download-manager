@@ -1,0 +1,108 @@
+name: Build APK
+
+on:
+  push:
+    branches:
+      - '**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-apk-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-apk:
+    name: Build Velo APK
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Prepare Gradle wrapper and debug keystore
+        run: |
+          chmod +x gradlew
+          if [ -f debug.keystore.base64 ]; then
+            base64 -d debug.keystore.base64 > debug.keystore
+          elif [ ! -f debug.keystore ]; then
+            keytool -genkeypair -v \
+              -keystore debug.keystore \
+              -storepass android \
+              -alias androiddebugkey \
+              -keypass android \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000 \
+              -dname "CN=Android Debug,O=Android,C=US"
+          fi
+
+      - name: Build Debug APK
+        run: ./gradlew :app:assembleDebug --stacktrace
+
+      - name: Package APK and checksum
+        id: package
+        env:
+          SHORT_SHA: ${{ github.sha }}
+        run: |
+          SHORT_SHA="${SHORT_SHA:0:7}"
+          APK_SRC=$(find app/build/outputs/apk/debug -maxdepth 2 -name "*.apk" | head -n 1)
+          if [ -z "$APK_SRC" ] || [ ! -f "$APK_SRC" ]; then
+            echo "Error: Debug APK not found." >&2
+            exit 1
+          fi
+
+          mkdir -p dist
+          APK_NAME="Velo-debug-${SHORT_SHA}.apk"
+          cp "$APK_SRC" "dist/${APK_NAME}"
+          (cd dist && sha256sum "${APK_NAME}" > "${APK_NAME}.sha256")
+
+          APK_SIZE=$(du -h "dist/${APK_NAME}" | cut -f1)
+          APK_SHA256=$(cut -d' ' -f1 "dist/${APK_NAME}.sha256")
+
+          echo "apk_name=${APK_NAME}" >> "$GITHUB_OUTPUT"
+          echo "apk_size=${APK_SIZE}" >> "$GITHUB_OUTPUT"
+          echo "apk_sha256=${APK_SHA256}" >> "$GITHUB_OUTPUT"
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Velo-APK-${{ github.run_number }}
+          path: |
+            dist/*.apk
+            dist/*.apk.sha256
+          retention-days: 30
+
+      - name: Write build summary
+        env:
+          APK_NAME: ${{ steps.package.outputs.apk_name }}
+          APK_SIZE: ${{ steps.package.outputs.apk_size }}
+          APK_SHA256: ${{ steps.package.outputs.apk_sha256 }}
+          REF_NAME: ${{ github.ref_name }}
+          COMMIT_SHA: ${{ github.sha }}
+        run: |
+          {
+            echo "## Velo APK Build Complete"
+            echo ""
+            echo "| Field | Value |"
+            echo "| --- | --- |"
+            echo "| Branch / Ref | \`${REF_NAME}\` |"
+            echo "| Commit | \`${COMMIT_SHA:0:7}\` |"
+            echo "| APK File | \`${APK_NAME}\` |"
+            echo "| Size | ${APK_SIZE} |"
+            echo "| SHA-256 | \`${APK_SHA256}\` |"
+          } >> "$GITHUB_STEP_SUMMARY"

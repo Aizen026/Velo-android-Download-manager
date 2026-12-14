@@ -1,0 +1,62 @@
+<resources>
+    <string name="app_name">Velo</string>
+    <string name="app_tagline">Parallel lane velocity</string>
+
+    <!-- Navigation -->
+    <string name="nav_downloads">Downloads</string>
+    <string name="nav_grabber">Grabber</string>
+    <string name="nav_settings">Settings</string>
+
+    <!-- Dashboard -->
+    <string name="dashboard_title">Velo</string>
+    <string name="action_add_download">New download</string>
+    <string name="action_pause">Pause</string>
+    <string name="action_resume">Resume</string>
+    <string name="action_retry">Retry</string>
+    <string name="action_delete">Remove</string>
+    <string name="action_open">Open file</string>
+    <string name="action_share">Share file</string>
+    <string name="action_pause_all">Pause all</string>
+    <string name="action_resume_all">Resume all</string>
+    <string name="empty_title">Ready for full velocity</string>
+    <string name="empty_subtitle">Add a direct link, share from any browser, or browse with the built-in Link Grabber to accelerate transfers across parallel lanes.</string>
+    <string name="action_paste_probe">Add URL</string>
+    <string name="action_open_grabber">Open Grabber</string>
+    <string name="action_try_sample">Try sample test file</string>
+
+    <!-- New Download Sheet -->
+    <string name="sheet_new_download">New Transfer</string>
+    <string name="hint_download_url">https://example.com/archive.zip</string>
+    <string name="label_url">Download URL</string>
+    <string name="label_filename">File name</string>
+    <string name="label_connections">Parallel lanes</string>
+    <string name="label_custom_headers">Custom HTTP Headers (optional)</string>
+    <string name="action_probe">Probe URL</string>
+    <string name="action_start_download">Start Transfer</string>
+    <string name="action_queue_paused">Add Paused</string>
+    <string name="action_paste">Paste</string>
+
+    <!-- Inspector -->
+    <string name="inspector_title">Transfer Inspector</string>
+    <string name="inspector_speed_graph">Real-Time Throughput</string>
+    <string name="inspector_segment_map">Parallel Lane Map</string>
+    <string name="inspector_server_info">Server &amp; HostLimits Telemetry</string>
+
+    <!-- Grabber -->
+    <string name="grabber_title">Link Grabber</string>
+    <string name="grabber_url_hint">Enter website URL or search...</string>
+    <string name="grabber_detected_sheet_title">Detected Resources</string>
+    <string name="grabber_empty_detected">Browse any page to sniff downloadable links and media streams automatically.</string>
+
+    <!-- Settings -->
+    <string name="settings_title">Settings</string>
+    <string name="settings_appearance">Appearance &amp; Glass Theme</string>
+    <string name="settings_accent">Velo Accent</string>
+    <string name="settings_engine">Transfer Engine</string>
+    <string name="settings_host_limits">Adaptive HostLimits</string>
+    <string name="settings_host_limits_empty">No hosts have triggered 429/503 throttling yet. Velo tracks per-domain concurrency caps automatically.</string>
+
+    <!-- Notification -->
+    <string name="notification_channel_downloads">Active Downloads</string>
+    <string name="notification_channel_desc">Shows live progress, speed, and remaining time for active multi-lane downloads</string>
+</resources>

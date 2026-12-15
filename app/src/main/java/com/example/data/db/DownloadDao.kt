@@ -39,6 +39,19 @@ interface DownloadDao {
     @Query("SELECT * FROM download_tasks WHERE status IN ('DOWNLOADING', 'QUEUED', 'PROBING', 'FINALIZING')")
     suspend fun getNonTerminalActiveTasks(): List<DownloadTaskEntity>
 
+    @Query("SELECT * FROM download_tasks WHERE status IN ('QUEUED', 'DOWNLOADING', 'PROBING') OR (status = 'PAUSED' AND autoPausedReason = 'Interrupted by restart') ORDER BY priority DESC, createdAt ASC")
+    suspend fun getBootResumableTasks(): List<DownloadTaskEntity>
+
+    @Query(
+        "SELECT * FROM download_tasks WHERE url = :url OR originalUrl = :url OR (:eTag IS NOT NULL AND :eTag != '' AND eTag = :eTag) OR (:totalBytes > 0 AND fileName = :fileName AND totalBytes = :totalBytes) ORDER BY updatedAt DESC LIMIT 5"
+    )
+    suspend fun findDuplicateCandidates(
+        url: String,
+        eTag: String?,
+        fileName: String,
+        totalBytes: Long
+    ): List<DownloadTaskEntity>
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertTask(task: DownloadTaskEntity): Long
 
@@ -124,9 +137,31 @@ interface DownloadDao {
     )
 
     @Query(
-        "UPDATE download_tasks SET status = 'PAUSED', activeConnections = 0, updatedAt = :updatedAt WHERE status IN ('DOWNLOADING', 'PROBING', 'FINALIZING')"
+        "UPDATE download_tasks SET laneMode = :laneMode, requestedConnections = :requestedConnections, safeSwitchEnabled = :safeSwitchEnabled, speedLimitKBps = :speedLimitKBps, updatedAt = :updatedAt WHERE id = :taskId"
     )
-    suspend fun pauseOrphanedTasksOnStartup(updatedAt: Long = System.currentTimeMillis())
+    suspend fun updateTaskLaneSettings(
+        taskId: Long,
+        laneMode: String,
+        requestedConnections: Int,
+        safeSwitchEnabled: Boolean,
+        speedLimitKBps: Int,
+        updatedAt: Long = System.currentTimeMillis()
+    )
+
+    @Query("UPDATE download_tasks SET extractedPath = :extractedPath, updatedAt = :updatedAt WHERE id = :taskId")
+    suspend fun updateTaskExtractedPath(
+        taskId: Long,
+        extractedPath: String?,
+        updatedAt: Long = System.currentTimeMillis()
+    )
+
+    @Query(
+        "UPDATE download_tasks SET status = 'PAUSED', activeConnections = 0, autoPausedReason = :autoPausedReason, updatedAt = :updatedAt WHERE status IN ('DOWNLOADING', 'PROBING', 'FINALIZING')"
+    )
+    suspend fun pauseOrphanedTasksOnStartup(
+        autoPausedReason: String? = "Interrupted by restart",
+        updatedAt: Long = System.currentTimeMillis()
+    )
 
     @Query("DELETE FROM download_tasks WHERE id = :taskId")
     suspend fun deleteTaskById(taskId: Long)

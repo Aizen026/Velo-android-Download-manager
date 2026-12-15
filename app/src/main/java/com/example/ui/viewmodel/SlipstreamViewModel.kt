@@ -19,10 +19,14 @@ import com.example.data.model.UserAgentProfile
 import com.example.data.prefs.AppPreferences
 import com.example.engine.ChecksumVerifier
 import com.example.engine.DeviceEnvironmentState
+import com.example.engine.DohProvider
 import com.example.engine.EngineEvent
 import com.example.engine.HttpProbeClient
+import com.example.engine.ProxyType
 import com.example.engine.SegmentPlanner
+import com.example.engine.StreamManifestEngine
 import com.example.engine.TaskTelemetry
+import com.example.engine.ThermalState
 import com.example.ui.theme.AccentPreset
 import com.example.ui.theme.ThemeMode
 import kotlinx.coroutines.Dispatchers
@@ -64,10 +68,13 @@ data class AddDownloadUiState(
     val laneMode: LaneMode = LaneMode.GRADUAL_STEP,
     val safeSwitchEnabled: Boolean = true,
     val priority: QueuePriority = QueuePriority.NORMAL,
+    val perTaskSpeedLimitKBps: Int = 0,
+    val autoExtract: Boolean = false,
     val customHeadersInput: String = "",
     val mirrorUrlsInput: String = "",
     val expectedChecksumInput: String = "",
     val probeState: ProbeUiState = ProbeUiState.Idle,
+    val duplicateCandidate: DownloadTaskEntity? = null,
     val sourceLabel: String? = null
 )
 
@@ -110,6 +117,7 @@ class SlipstreamViewModel(application: Application) : AndroidViewModel(applicati
 
     val telemetry: StateFlow<Map<Long, TaskTelemetry>> = engine.telemetry
     val deviceEnvironment: StateFlow<DeviceEnvironmentState> = engine.networkPowerMonitor.state
+    val thermalState: StateFlow<ThermalState> = engine.thermalGuard.state
 
     private val _selectedCategory = MutableStateFlow(DownloadCategory.ALL)
     val selectedCategory: StateFlow<DownloadCategory> = _selectedCategory.asStateFlow()
@@ -233,6 +241,9 @@ class SlipstreamViewModel(application: Application) : AndroidViewModel(applicati
         prefillFileName: String = ""
     ) {
         val prefs = preferences.value
+        if (prefillUrl.isNotBlank()) {
+            engine.preWarmUrl(prefillUrl)
+        }
         _addSheetState.value = AddDownloadUiState(
             isVisible = true,
             urlInput = prefillUrl,
@@ -241,12 +252,18 @@ class SlipstreamViewModel(application: Application) : AndroidViewModel(applicati
             laneMode = prefs.defaultLaneMode,
             safeSwitchEnabled = prefs.safeSwitchEnabled,
             priority = QueuePriority.NORMAL,
+            perTaskSpeedLimitKBps = 0,
+            autoExtract = prefs.autoExtractArchives,
             customHeadersInput = prefillHeaders,
             mirrorUrlsInput = "",
             expectedChecksumInput = "",
             probeState = ProbeUiState.Idle,
+            duplicateCandidate = null,
             sourceLabel = sourceLabel
         )
+        if (prefillUrl.isNotBlank()) {
+            checkDuplicateCandidate(prefillUrl, null, prefillFileName, -1L)
+        }
         if (autoProbe && prefillUrl.isNotBlank()) {
             probeCurrentUrl()
         }
@@ -259,9 +276,13 @@ class SlipstreamViewModel(application: Application) : AndroidViewModel(applicati
 
     fun updateAddUrl(url: String) {
         val trimmed = url.trim()
-        val inferredName = if (trimmed.startsWith("http://", ignoreCase = true) ||
+        val isHttp = trimmed.startsWith("http://", ignoreCase = true) ||
             trimmed.startsWith("https://", ignoreCase = true)
-        ) {
+        if (isHttp) {
+            // Speculative DNS + TLS pre-warming as soon as user pastes a link
+            engine.preWarmUrl(trimmed)
+        }
+        val inferredName = if (isHttp) {
             val candidate = HttpProbeClient.resolveFileName(null, trimmed, null)
             if (candidate.startsWith("velo_file_")) "" else candidate
         } else ""
@@ -269,8 +290,43 @@ class SlipstreamViewModel(application: Application) : AndroidViewModel(applicati
             state.copy(
                 urlInput = url,
                 fileNameInput = if (state.fileNameInput.isBlank()) inferredName else state.fileNameInput,
-                probeState = ProbeUiState.Idle
+                probeState = ProbeUiState.Idle,
+                duplicateCandidate = null
             )
+        }
+        if (isHttp) {
+            checkDuplicateCandidate(trimmed, null, inferredName, -1L)
+        }
+    }
+
+    private fun checkDuplicateCandidate(url: String, eTag: String?, fileName: String, totalBytes: Long) {
+        viewModelScope.launch {
+            val match = repository.findDuplicateCandidates(
+                url = url,
+                eTag = eTag,
+                fileName = fileName,
+                totalBytes = totalBytes
+            ).firstOrNull()
+            if (match != null && _addSheetState.value.urlInput.trim() == url.trim()) {
+                _addSheetState.update { it.copy(duplicateCandidate = match) }
+            }
+        }
+    }
+
+    fun dismissDuplicateWarning() {
+        _addSheetState.update { it.copy(duplicateCandidate = null) }
+    }
+
+    fun resumeDuplicateCandidate(taskId: Long) {
+        activeProbeJob?.cancel()
+        _addSheetState.update { it.copy(isVisible = false, duplicateCandidate = null) }
+        val existing = allTasks.value.firstOrNull { it.task.id == taskId }?.task
+        if (existing?.statusEnum == DownloadStatus.COMPLETED) {
+            _selectedInspectorTaskId.value = taskId
+            _snackbarMessages.tryEmit("Opened existing completed file: ${existing.fileName}")
+        } else {
+            engine.startOrResume(taskId)
+            _snackbarMessages.tryEmit("Resumed existing download instead of duplicating")
         }
     }
 
@@ -298,6 +354,14 @@ class SlipstreamViewModel(application: Application) : AndroidViewModel(applicati
 
     fun updateAddPriority(priority: QueuePriority) {
         _addSheetState.update { it.copy(priority = priority) }
+    }
+
+    fun updateAddSpeedLimitKBps(kbps: Int) {
+        _addSheetState.update { it.copy(perTaskSpeedLimitKBps = kbps.coerceIn(0, 51200)) }
+    }
+
+    fun updateAddAutoExtract(enabled: Boolean) {
+        _addSheetState.update { it.copy(autoExtract = enabled) }
     }
 
     fun updateAddCustomHeaders(headers: String) {
@@ -348,11 +412,18 @@ class SlipstreamViewModel(application: Application) : AndroidViewModel(applicati
                             )
                         }
                     }
+                    val duplicate = repository.findDuplicateCandidates(
+                        url = probe.finalUrl,
+                        eTag = probe.eTag,
+                        fileName = probe.fileName,
+                        totalBytes = probe.contentLength
+                    ).firstOrNull()
                     _addSheetState.update { state ->
                         state.copy(
                             fileNameInput = state.fileNameInput.ifBlank { probe.fileName },
                             connections = suggestedLanes,
-                            probeState = ProbeUiState.Ready(probe, existingCap)
+                            probeState = ProbeUiState.Ready(probe, existingCap),
+                            duplicateCandidate = duplicate ?: state.duplicateCandidate
                         )
                     }
                 },
@@ -435,7 +506,10 @@ class SlipstreamViewModel(application: Application) : AndroidViewModel(applicati
                 probeLatencyMs = probe?.probeLatencyMs ?: -1L,
                 redirectCount = probe?.redirectCount ?: 0,
                 serverDigestHeader = probe?.serverDigestHeader,
-                expectedChecksum = state.expectedChecksumInput.trim().ifBlank { null }
+                expectedChecksum = state.expectedChecksumInput.trim().ifBlank { null },
+                speedLimitKBps = state.perTaskSpeedLimitKBps,
+                autoExtract = state.autoExtract,
+                isStreamManifest = StreamManifestEngine.isStreamManifestUrl(finalUrl, mimeType)
             )
             val newId = repository.insertTask(entity)
             if (startImmediately) {
@@ -482,6 +556,22 @@ class SlipstreamViewModel(application: Application) : AndroidViewModel(applicati
 
     fun refreshExpiredUrl(taskId: Long, newUrl: String) {
         engine.refreshUrlAndResume(taskId, newUrl)
+    }
+
+    fun updateTaskLaneConfig(
+        taskId: Long,
+        laneMode: LaneMode,
+        requestedConnections: Int,
+        safeSwitchEnabled: Boolean,
+        speedLimitKBps: Int
+    ) {
+        engine.updateTaskLaneConfig(
+            taskId = taskId,
+            laneMode = laneMode,
+            requestedConnections = requestedConnections,
+            safeSwitchEnabled = safeSwitchEnabled,
+            speedLimitKBps = speedLimitKBps
+        )
     }
 
     fun updateTaskMirrors(taskId: Long, mirrorsRaw: String) {
@@ -625,6 +715,32 @@ class SlipstreamViewModel(application: Application) : AndroidViewModel(applicati
     fun setAdaptiveLaneAimd(enabled: Boolean) { viewModelScope.launch { prefsRepo.setAdaptiveLaneAimd(enabled) } }
     fun setDefaultLaneMode(mode: LaneMode) { viewModelScope.launch { prefsRepo.setDefaultLaneMode(mode) } }
     fun setSafeSwitchEnabled(enabled: Boolean) { viewModelScope.launch { prefsRepo.setSafeSwitchEnabled(enabled) } }
+    fun setDohProvider(provider: DohProvider) { viewModelScope.launch { prefsRepo.setDohProvider(provider) } }
+    fun setEdgeRacingEnabled(enabled: Boolean) { viewModelScope.launch { prefsRepo.setEdgeRacingEnabled(enabled) } }
+    fun setBdpSocketTuningEnabled(enabled: Boolean) { viewModelScope.launch { prefsRepo.setBdpSocketTuningEnabled(enabled) } }
+    fun setMirrorSwarmingEnabled(enabled: Boolean) { viewModelScope.launch { prefsRepo.setMirrorSwarmingEnabled(enabled) } }
+    fun setThermalGuardEnabled(enabled: Boolean) { viewModelScope.launch { prefsRepo.setThermalGuardEnabled(enabled) } }
+    fun setAutoResumeOnBoot(enabled: Boolean) { viewModelScope.launch { prefsRepo.setAutoResumeOnBoot(enabled) } }
+    fun setAutoExtractArchives(enabled: Boolean) { viewModelScope.launch { prefsRepo.setAutoExtractArchives(enabled) } }
+    fun setCategorySubfoldersEnabled(enabled: Boolean) { viewModelScope.launch { prefsRepo.setCategorySubfoldersEnabled(enabled) } }
+    fun setCookieSyncEnabled(enabled: Boolean) { viewModelScope.launch { prefsRepo.setCookieSyncEnabled(enabled) } }
+    fun setGrabberAdBlockEnabled(enabled: Boolean) { viewModelScope.launch { prefsRepo.setGrabberAdBlockEnabled(enabled) } }
+    fun setProxyConfig(
+        type: ProxyType,
+        host: String,
+        port: Int,
+        username: String,
+        password: String,
+        bypassHosts: String
+    ) {
+        viewModelScope.launch {
+            prefsRepo.setProxyConfig(type, host, port, username, password, bypassHosts)
+            _snackbarMessages.tryEmit(
+                if (type == ProxyType.DIRECT) "Proxy disabled — using direct connections"
+                else "Saved ${type.label} proxy ($host:$port)"
+            )
+        }
+    }
 
     fun resetHostLimit(host: String) {
         viewModelScope.launch {

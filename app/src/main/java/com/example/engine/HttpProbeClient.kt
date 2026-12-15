@@ -186,12 +186,19 @@ class HttpProbeClient(okHttpClient: OkHttpClient) {
             finalUrl = finalUrl,
             mimeType = mimeType
         )
-        val protocolLabel = when (response.protocol) {
+        val altSvc = response.header("Alt-Svc")?.lowercase(Locale.US).orEmpty()
+        val h3Capable = altSvc.contains("h3=") || altSvc.contains("h3-")
+        val baseProtocol = when (response.protocol) {
             Protocol.HTTP_2 -> "HTTP/2"
             Protocol.HTTP_1_1 -> "HTTP/1.1"
             Protocol.HTTP_1_0 -> "HTTP/1.0"
             Protocol.QUIC -> "HTTP/3 (QUIC)"
             else -> response.protocol.toString().uppercase(Locale.US)
+        }
+        val protocolLabel = if (h3Capable && response.protocol != Protocol.QUIC) {
+            "$baseProtocol · H3-Ready"
+        } else {
+            baseProtocol
         }
         val handshake = response.handshake
         val tlsLabel = handshake?.let {

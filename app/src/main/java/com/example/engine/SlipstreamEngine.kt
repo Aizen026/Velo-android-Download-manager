@@ -7,6 +7,7 @@ import com.example.data.model.DownloadStatus
 import com.example.data.model.DownloadTaskEntity
 import com.example.data.model.Formatters
 import com.example.data.model.LaneMode
+import com.example.data.model.QueuePriority
 import com.example.data.model.SegmentStatus
 import com.example.data.prefs.AppPreferences
 import com.example.data.prefs.PreferencesRepository
@@ -46,6 +47,7 @@ import java.nio.ByteBuffer
 import java.nio.channels.FileChannel
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 
@@ -91,15 +93,24 @@ class SlipstreamEngine(
     private val probeClient: HttpProbeClient,
     private val repository: DownloadRepository,
     private val hostLimitsGuard: HostLimitsGuard,
-    private val preferencesRepository: PreferencesRepository
+    private val preferencesRepository: PreferencesRepository,
+    val thermalGuard: ThermalGuard,
+    private val bdpSocketFactory: AdaptiveBdpSocketFactory,
+    private val dohEdgeDns: DohAndEdgeRacingDns,
+    private val connectionWarmer: ConnectionWarmer
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val activeJobs = ConcurrentHashMap<Long, Job>()
     private val activeCoordinators = ConcurrentHashMap<Long, SegmentCoordinator>()
+    private val activeStreamCalls = ConcurrentHashMap<Long, CopyOnWriteArrayList<okhttp3.Call>>()
     private val activeHostsByTask = ConcurrentHashMap<Long, String>()
     private val pausingTasks = ConcurrentHashMap.newKeySet<Long>()
     private val schedulerMutex = Mutex()
     private val bandwidthLimiter = BandwidthLimiter()
+
+    fun preWarmUrl(url: String) {
+        connectionWarmer.preWarm(url)
+    }
 
     val networkPowerMonitor = NetworkPowerMonitor(
         context = context,
@@ -235,6 +246,7 @@ class SlipstreamEngine(
         pausingTasks.add(taskId)
         // Synchronously abort all active OkHttp sockets immediately so pause feels instant (<10ms)
         activeCoordinators.remove(taskId)?.cancelAllActiveCalls()
+        activeStreamCalls.remove(taskId)?.forEach { runCatching { it.cancel() } }
         val existingJob = activeJobs[taskId]
         existingJob?.cancel()
 
@@ -289,9 +301,80 @@ class SlipstreamEngine(
         }
     }
 
+    fun updateTaskLaneConfig(
+        taskId: Long,
+        laneMode: LaneMode,
+        requestedConnections: Int,
+        safeSwitchEnabled: Boolean,
+        speedLimitKBps: Int
+    ) {
+        scope.launch {
+            val clampedLanes = if (laneMode == LaneMode.SINGLE_FIXED) {
+                1
+            } else {
+                requestedConnections.coerceIn(1, SegmentPlanner.MAX_USER_LANES)
+            }
+            val clampedSpeed = speedLimitKBps.coerceIn(0, 51200)
+            val wasRunning = activeJobs[taskId]?.isActive == true
+            repository.updateTaskLaneSettings(
+                taskId = taskId,
+                laneMode = laneMode.name,
+                requestedConnections = clampedLanes,
+                safeSwitchEnabled = safeSwitchEnabled,
+                speedLimitKBps = clampedSpeed
+            )
+            if (wasRunning) {
+                pausingTasks.add(taskId)
+                activeCoordinators.remove(taskId)?.cancelAllActiveCalls()
+                activeStreamCalls.remove(taskId)?.forEach { runCatching { it.cancel() } }
+                val oldJob = activeJobs[taskId]
+                oldJob?.cancel()
+                if (oldJob != null) {
+                    withTimeoutOrNull(1_500L) { oldJob.join() }
+                    activeJobs.remove(taskId, oldJob)
+                }
+                pausingTasks.remove(taskId)
+                startOrResume(taskId)
+                _events.tryEmit(
+                    EngineEvent.InfoNotice(
+                        "Live switched to ${laneMode.label} ($clampedLanes lane${if (clampedLanes == 1) "" else "s"})"
+                    )
+                )
+            } else {
+                _events.tryEmit(
+                    EngineEvent.InfoNotice(
+                        "Updated lanes to ${laneMode.label} ($clampedLanes)"
+                    )
+                )
+            }
+        }
+    }
+
+    fun resumeInterruptedAfterBoot() {
+        scope.launch {
+            val prefs = preferencesRepository.preferencesFlow.first()
+            if (!prefs.autoResumeOnBoot) return@launch
+            val blocked = networkPowerMonitor.evaluateBlockingReason(prefs)
+            if (blocked != null) return@launch
+            val resumable = repository.getBootResumableTasks()
+            if (resumable.isEmpty()) return@launch
+            resumable.forEach { task ->
+                repository.updateTaskStatus(
+                    taskId = task.id,
+                    status = DownloadStatus.QUEUED.name,
+                    errorMessage = null,
+                    activeConnections = 0,
+                    autoPausedReason = null
+                )
+            }
+            pumpQueue()
+        }
+    }
+
     fun deleteTask(taskId: Long, deleteLocalFile: Boolean = false) {
         pausingTasks.add(taskId)
         activeCoordinators.remove(taskId)?.cancelAllActiveCalls()
+        activeStreamCalls.remove(taskId)?.forEach { runCatching { it.cancel() } }
         val existingJob = activeJobs[taskId]
         existingJob?.cancel()
 
@@ -442,6 +525,14 @@ class SlipstreamEngine(
             return
         }
 
+        connectionWarmer.preWarm(task.url)
+
+        // Native HLS (.m3u8) / MPEG-DASH (.mpd) parallel segment stream pipeline
+        if (StreamManifestEngine.isStreamManifestUrl(task.url, task.mimeType) || task.isStreamManifest) {
+            runStreamManifestTask(task, prefs)
+            return
+        }
+
         // Fast inline background probe when user tapped "Start Transfer" immediately without waiting for sheet probe
         if (task.totalBytes <= 0L) {
             repository.updateTaskStatus(
@@ -518,13 +609,24 @@ class SlipstreamEngine(
                 if (safeSwitchOn) hostLimitsGuard.getEffectiveConnections(task.host, baseReq) else baseReq
             }
         }
-        val effectiveConnections = when (laneMode) {
+        val rawEffectiveConnections = when (laneMode) {
             LaneMode.SINGLE_FIXED -> 1
             LaneMode.FIXED_CUSTOM, LaneMode.GRADUAL_STEP -> SegmentPlanner.computeOptimalLanes(
                 totalBytes = task.totalBytes,
                 requestedConnections = requestedForMode,
                 supportsRanges = task.supportsRanges,
                 strictFixed = true
+            )
+        }
+        val effectiveConnections = thermalGuard.maxRecommendedLanes(
+            requested = rawEffectiveConnections,
+            guardEnabled = prefs.thermalGuardEnabled
+        )
+        if (effectiveConnections < rawEffectiveConnections) {
+            _events.tryEmit(
+                EngineEvent.InfoNotice(
+                    "Thermal Guard scaled ${task.fileName} to $effectiveConnections lanes (${thermalGuard.state.value.summaryLabel})"
+                )
             )
         }
 
@@ -713,13 +815,13 @@ class SlipstreamEngine(
 
             if (currentCoordinator.isAllComplete()) {
                 repository.updateTaskStatus(taskId, DownloadStatus.FINALIZING.name, activeConnections = 0)
-                val finalSize = stagingFile.length().coerceAtLeast(currentCoordinator.totalDownloadedBytes())
+                var finalSize = stagingFile.length().coerceAtLeast(currentCoordinator.totalDownloadedBytes())
 
                 // End-to-end SHA-256 & MD5 checksum verification before publishing
                 val shouldComputeChecksum = prefs.autoChecksumEnabled ||
                     !task.expectedChecksum.isNullOrBlank() ||
                     !task.serverDigestHeader.isNullOrBlank()
-                val checksumReport = if (shouldComputeChecksum) {
+                var checksumReport = if (shouldComputeChecksum) {
                     ChecksumVerifier.computeAndVerify(
                         file = stagingFile,
                         expectedChecksum = task.expectedChecksum,
@@ -727,15 +829,82 @@ class SlipstreamEngine(
                     )
                 } else null
 
+                // Block-Level Self-Healing: if checksum mismatches on a multi-lane download,
+                // automatically attempt 1 clean HTTP/2 single-lane repair pass before declaring mismatch.
+                if (checksumReport?.status == ChecksumStatus.MISMATCH &&
+                    effectiveConnections > 1 &&
+                    !pausingTasks.contains(taskId)
+                ) {
+                    _events.tryEmit(
+                        EngineEvent.InfoNotice("Checksum mismatch on ${task.fileName} — running clean self-healing repair pass")
+                    )
+                    repository.deleteSegmentsForTask(taskId)
+                    val healSeg = DownloadSegmentEntity(
+                        taskId = taskId,
+                        segmentIndex = 0,
+                        startByte = 0L,
+                        endByte = if (task.totalBytes > 0L) task.totalBytes - 1L else -1L,
+                        currentByte = 0L,
+                        status = SegmentStatus.PENDING.name
+                    )
+                    val healSegId = repository.insertSegment(healSeg)
+                    val healTask = task.copy(
+                        supportsRanges = false,
+                        requestedConnections = 1,
+                        laneMode = LaneMode.SINGLE_FIXED.name
+                    )
+                    RandomAccessFile(stagingFile, "rw").use { healRaf ->
+                        healRaf.setLength(0L)
+                        val healCoord = SegmentCoordinator(
+                            task = healTask,
+                            initialSegments = listOf(healSeg.copy(id = healSegId)),
+                            repository = repository,
+                            workStealingEnabled = false,
+                            maxWorkers = AtomicInteger(1),
+                            workStealCounter = AtomicInteger(0)
+                        )
+                        healCoord.forceHttp2Client.set(true)
+                        activeCoordinators[taskId] = healCoord
+                        currentCoordinator = healCoord
+                        runWorkersAndTelemetry(healTask, healCoord, healRaf.channel, 1, prefs, activeSourceRef)
+                    }
+                    if (currentCoordinator.isAllComplete()) {
+                        finalSize = stagingFile.length().coerceAtLeast(currentCoordinator.totalDownloadedBytes())
+                        checksumReport = ChecksumVerifier.computeAndVerify(
+                            file = stagingFile,
+                            expectedChecksum = task.expectedChecksum,
+                            serverDigestHeader = task.serverDigestHeader
+                        )
+                    }
+                }
+
                 if (checksumReport?.status == ChecksumStatus.MISMATCH) {
                     _events.tryEmit(EngineEvent.ChecksumMismatch(task.fileName))
                 }
 
+                // Post-Download Pipeline: optional Zip-Slip-safe ZIP extraction (before MediaStore export deletes staging)
+                var extractedSummary: String? = null
+                val shouldAutoExtract = (task.autoExtract || prefs.autoExtractArchives) &&
+                    task.fileName.endsWith(".zip", ignoreCase = true)
+                if (shouldAutoExtract) {
+                    PostDownloadPipeline.extractZipSafely(context, stagingFile, task.fileName)
+                        .onSuccess { res ->
+                            repository.updateTaskExtractedPath(taskId, res.outputDir.absolutePath)
+                            extractedSummary = "Extracted ${res.extractedFileCount} file(s)"
+                            _events.tryEmit(EngineEvent.InfoNotice("Extracted ${task.fileName} (${res.extractedFileCount} files)"))
+                        }
+                        .onFailure { err ->
+                            _events.tryEmit(EngineEvent.InfoNotice("Auto-extract skipped: ${err.message}"))
+                        }
+                }
+
+                val categorySubfolder = if (prefs.categorySubfoldersEnabled) task.categoryEnum.label else null
                 val exportedUri = StorageExporter.publishCompletedFile(
                     context = context,
                     stagingFile = stagingFile,
                     fileName = task.fileName,
-                    mimeType = task.mimeType
+                    mimeType = task.mimeType,
+                    categorySubfolder = categorySubfolder
                 )
                 val finalStatus = checksumReport?.status ?: ChecksumStatus.NONE
                 repository.markTaskCompleted(
@@ -746,6 +915,17 @@ class SlipstreamEngine(
                     sha256 = checksumReport?.sha256,
                     md5 = checksumReport?.md5,
                     checksumStatus = finalStatus.name
+                )
+
+                // Rich completion notification with one-tap Open & Share actions
+                DownloadForegroundService.showCompletionNotification(
+                    context = context,
+                    taskId = taskId.toString(),
+                    fileName = task.fileName,
+                    mimeType = task.mimeType,
+                    exportedUri = exportedUri,
+                    sizeBytes = finalSize,
+                    extractedSummary = extractedSummary
                 )
 
                 // Automatic host-limit recovery on clean completion
@@ -764,6 +944,21 @@ class SlipstreamEngine(
                 repository.updateTaskStatus(taskId, DownloadStatus.FAILED.name, errorMessage = errMsg, activeConnections = 0)
                 _events.tryEmit(EngineEvent.DownloadFailed(taskId, task.fileName, errMsg))
             }
+        } catch (redirect: HtmlRedirectResolvedException) {
+            val newHost = runCatching { URI(redirect.resolvedUrl).host.orEmpty() }.getOrDefault(task.host)
+            repository.updateTask(
+                task.copy(
+                    url = redirect.resolvedUrl,
+                    activeSourceUrl = redirect.resolvedUrl,
+                    host = newHost,
+                    totalBytes = -1L,
+                    downloadedBytes = 0L,
+                    errorMessage = null
+                )
+            )
+            repository.deleteSegmentsForTask(taskId)
+            _events.tryEmit(EngineEvent.InfoNotice("${redirect.reason} — restarting download"))
+            runDownloadTask(taskId)
         } catch (ce: CancellationException) {
             withContext(NonCancellable) {
                 currentCoordinator.flushCheckpointsToDb(markActiveAsPaused = true)
@@ -783,7 +978,143 @@ class SlipstreamEngine(
             repository.updateTaskStatus(taskId, DownloadStatus.FAILED.name, errorMessage = msg, activeConnections = 0)
             _events.tryEmit(EngineEvent.DownloadFailed(taskId, task.fileName, msg))
         } finally {
+            bandwidthLimiter.clearTaskBucket(taskId.toString())
             activeCoordinators.remove(taskId, currentCoordinator)
+        }
+    }
+
+    private suspend fun runStreamManifestTask(initialTask: DownloadTaskEntity, prefs: AppPreferences) {
+        var task = initialTask
+        val taskId = task.id
+        val calls = CopyOnWriteArrayList<okhttp3.Call>()
+        activeStreamCalls[taskId] = calls
+        val startMs = System.currentTimeMillis()
+        try {
+            val stagingFile = if (task.stagingPath.isNotBlank()) {
+                File(task.stagingPath).also { it.parentFile?.mkdirs() }
+            } else {
+                StorageExporter.createStagingFile(context, task.fileName).also { created ->
+                    task = task.copy(stagingPath = created.absolutePath, isStreamManifest = true)
+                    repository.updateTask(task)
+                }
+            }
+            val lanes = thermalGuard.maxRecommendedLanes(
+                requested = if (task.laneModeEnum == LaneMode.SINGLE_FIXED) 1 else task.requestedConnections.coerceIn(1, 16),
+                guardEnabled = prefs.thermalGuardEnabled
+            )
+            repository.updateTaskStatus(
+                taskId = taskId,
+                status = DownloadStatus.DOWNLOADING.name,
+                errorMessage = null,
+                activeConnections = lanes,
+                autoPausedReason = null
+            )
+
+            val priorityWeight = when (task.priorityEnum) {
+                QueuePriority.HIGH -> 3
+                QueuePriority.LOW -> 1
+                QueuePriority.NORMAL -> 2
+            }
+            val speedHistory = ArrayDeque<Long>(48)
+            val result = StreamManifestEngine.downloadStreamManifest(
+                client = okHttpClient,
+                manifestUrl = task.url,
+                headers = task.parsedHeaders(),
+                stagingFile = stagingFile,
+                parallelLanes = lanes,
+                bandwidthLimiter = bandwidthLimiter,
+                taskId = taskId.toString(),
+                priorityWeight = priorityWeight,
+                taskSpeedLimitKBps = task.speedLimitKBps,
+                activeCalls = calls,
+                onProgress = { downloadedBytes, completedSegments, totalSegments, speed, _ ->
+                    if (speedHistory.size >= 48) speedHistory.removeFirst()
+                    speedHistory.addLast(speed)
+                    val estimatedTotal = if (completedSegments > 0) {
+                        (downloadedBytes / completedSegments) * totalSegments
+                    } else -1L
+                    bdpSocketFactory.updateNetworkMetrics(speed, task.probeLatencyMs)
+                    val elapsedMs = (System.currentTimeMillis() - startMs).coerceAtLeast(0L)
+                    _telemetry.update { map ->
+                        if (pausingTasks.contains(taskId)) map else map + (taskId to TaskTelemetry(
+                            taskId = taskId,
+                            downloadedBytes = downloadedBytes,
+                            totalBytes = estimatedTotal,
+                            speedBytesPerSec = speed,
+                            smoothedSpeedBytesPerSec = speed,
+                            peakSpeedBytesPerSec = maxOf(task.peakSpeedBytesPerSec, speed),
+                            remainingSeconds = if (estimatedTotal > downloadedBytes && speed > 0L) {
+                                (estimatedTotal - downloadedBytes) / speed
+                            } else -1L,
+                            activeDurationMs = task.activeDurationMs + elapsedMs,
+                            activeWorkers = lanes,
+                            activeSourceHost = task.host,
+                            speedHistory = speedHistory.toList()
+                        ))
+                    }
+                    repository.updateTaskProgress(
+                        taskId = taskId,
+                        downloadedBytes = downloadedBytes,
+                        activeConnections = lanes,
+                        workStealCount = 0,
+                        activeDurationMs = task.activeDurationMs + elapsedMs,
+                        peakSpeed = speed
+                    )
+                }
+            )
+
+            repository.updateTaskStatus(taskId, DownloadStatus.FINALIZING.name, activeConnections = 0)
+            val finalFileName = if (task.fileName.endsWith(".m3u8", true) || task.fileName.endsWith(".mpd", true)) {
+                "${task.fileName.substringBeforeLast('.')}.${result.suggestedExtension}"
+            } else {
+                task.fileName
+            }
+            if (finalFileName != task.fileName || task.mimeType != result.suggestedMimeType) {
+                task = task.copy(fileName = finalFileName, mimeType = result.suggestedMimeType)
+                repository.updateTask(task)
+            }
+
+            val categorySubfolder = if (prefs.categorySubfoldersEnabled) task.categoryEnum.label else null
+            val exportedUri = StorageExporter.publishCompletedFile(
+                context = context,
+                stagingFile = stagingFile,
+                fileName = task.fileName,
+                mimeType = task.mimeType,
+                categorySubfolder = categorySubfolder
+            )
+            val checksumReport = if (prefs.autoChecksumEnabled && stagingFile.exists()) {
+                ChecksumVerifier.computeAndVerify(stagingFile, task.expectedChecksum, null)
+            } else null
+            val finalDuration = task.activeDurationMs + (System.currentTimeMillis() - startMs).coerceAtLeast(0L)
+            repository.markTaskCompleted(
+                taskId = taskId,
+                finalSize = result.totalBytes,
+                activeDurationMs = finalDuration,
+                exportedUri = exportedUri,
+                sha256 = checksumReport?.sha256,
+                md5 = checksumReport?.md5,
+                checksumStatus = (checksumReport?.status ?: ChecksumStatus.NONE).name
+            )
+            DownloadForegroundService.showCompletionNotification(
+                context = context,
+                taskId = taskId.toString(),
+                fileName = task.fileName,
+                mimeType = task.mimeType,
+                exportedUri = exportedUri,
+                sizeBytes = result.totalBytes,
+                extractedSummary = result.streamSummary
+            )
+            _events.tryEmit(EngineEvent.DownloadCompleted(taskId, task.fileName, checksumReport?.status ?: ChecksumStatus.NONE))
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (e: Exception) {
+            if (pausingTasks.contains(taskId) || !currentCoroutineContext().isActive) return
+            val msg = e.message ?: "Stream transfer failed"
+            repository.updateTaskStatus(taskId, DownloadStatus.FAILED.name, errorMessage = msg, activeConnections = 0)
+            _events.tryEmit(EngineEvent.DownloadFailed(taskId, task.fileName, msg))
+        } finally {
+            bandwidthLimiter.clearTaskBucket(taskId.toString())
+            activeStreamCalls.remove(taskId)
         }
     }
 
@@ -800,6 +1131,27 @@ class SlipstreamEngine(
         val sessionStartMs = System.currentTimeMillis()
         val mirrorCandidates = (listOf(task.url) + task.parsedMirrors()).distinct()
         val mirrorIndex = AtomicInteger(mirrorCandidates.indexOf(activeSourceRef.get()).coerceAtLeast(0))
+        // Simultaneous Multi-Mirror Swarming pool: verify compatible mirrors so parallel lanes stripe across all healthy hosts
+        val swarmMirrors = CopyOnWriteArrayList<String>().apply { add(activeSourceRef.get()) }
+        if (prefs.mirrorSwarmingEnabled && mirrorCandidates.size > 1 && workerSlots > 1) {
+            launch {
+                for (mirror in mirrorCandidates) {
+                    if (mirror == activeSourceRef.get()) continue
+                    val ok = probeClient.verifyMirrorCompatibility(
+                        mirrorUrl = mirror,
+                        expectedTotalBytes = task.totalBytes,
+                        customHeaders = task.parsedHeaders(),
+                        userAgent = prefs.userAgentProfile.headerValue
+                    )
+                    if (ok && !swarmMirrors.contains(mirror)) {
+                        swarmMirrors.add(mirror)
+                    }
+                }
+                if (swarmMirrors.size > 1) {
+                    _events.tryEmit(EngineEvent.InfoNotice("Mirror Swarm active across ${swarmMirrors.size} mirrors"))
+                }
+            }
+        }
         // Pinned final CDN URL after redirects so subsequent lanes/retries hit the same fast edge node
         val resolvedCdnUrlRef = AtomicReference<String?>(null)
 
@@ -827,6 +1179,7 @@ class SlipstreamEngine(
                 }
                 val effectiveSpeed = if (emaSpeed > 0L) emaSpeed else speed
                 coordinator.currentSpeedBytesPerSec.set(effectiveSpeed)
+                bdpSocketFactory.updateNetworkMetrics(effectiveSpeed, task.probeLatencyMs)
                 if (speed > coordinator.peakSpeedBytesPerSec.get()) {
                     coordinator.peakSpeedBytesPerSec.set(speed)
                 }
@@ -1017,6 +1370,7 @@ class SlipstreamEngine(
                         activeWorkerCount = activeWorkerCount,
                         prefs = prefs,
                         mirrorCandidates = mirrorCandidates,
+                        swarmMirrors = swarmMirrors,
                         mirrorIndex = mirrorIndex,
                         activeSourceRef = activeSourceRef,
                         resolvedCdnUrlRef = resolvedCdnUrlRef
@@ -1048,23 +1402,29 @@ class SlipstreamEngine(
         activeWorkerCount: AtomicInteger,
         prefs: AppPreferences,
         mirrorCandidates: List<String>,
+        swarmMirrors: CopyOnWriteArrayList<String>,
         mirrorIndex: AtomicInteger,
         activeSourceRef: AtomicReference<String>,
         resolvedCdnUrlRef: AtomicReference<String?>
     ) {
         val headers = task.parsedHeaders()
+        var lastLaneSpeed = 0L
         while (true) {
             if (coordinator.needsSingleStreamRestart || coordinator.linkExpiredStatusCode != null) return
             if (workerSlotIndex >= coordinator.maxWorkers.get()) return
 
-            val currentSourceUrl = resolvedCdnUrlRef.get() ?: activeSourceRef.get()
+            val currentSourceUrl = if (prefs.mirrorSwarmingEnabled && swarmMirrors.size > 1) {
+                swarmMirrors[workerSlotIndex % swarmMirrors.size]
+            } else {
+                resolvedCdnUrlRef.get() ?: activeSourceRef.get()
+            }
             val currentHost = runCatching { URI(currentSourceUrl).host }.getOrNull() ?: task.host
             val backoffMs = hostLimitsGuard.getBackoffDelayMs(currentHost)
             if (backoffMs > 0L) {
                 delay(backoffMs.coerceAtMost(8_000L))
             }
 
-            val segment = coordinator.claimOrStealNextSegment() ?: return
+            val segment = coordinator.claimOrStealNextSegment(thiefSpeedBytesPerSec = lastLaneSpeed) ?: return
             if (segment.wasStolen && segment.newlyStolenNotified.compareAndSet(false, true)) {
                 _events.tryEmit(EngineEvent.WorkStolen(task.id, segment.segmentIndex))
             }
@@ -1082,6 +1442,10 @@ class SlipstreamEngine(
                     prefs = prefs,
                     resolvedCdnUrlRef = resolvedCdnUrlRef
                 )
+                lastLaneSpeed = segment.lastSpeedBytesPerSec.get()
+            } catch (redirect: HtmlRedirectResolvedException) {
+                coordinator.releaseSegment(segment, SegmentStatus.PAUSED)
+                throw redirect
             } catch (ce: CancellationException) {
                 runCatching { channel.force(false) }
                 coordinator.releaseSegment(segment, SegmentStatus.PAUSED)
@@ -1448,29 +1812,57 @@ class SlipstreamEngine(
                 }
             }
 
+            // Smart Challenge / HTML Redirect Gate Detector: if a non-HTML file download returns text/html
+            // on byte 0, inspect the snippet to unwrap meta-refresh / direct download links automatically.
+            val respContentType = response.header("Content-Type")?.lowercase(Locale.US).orEmpty()
+            val isExpectedHtml = task.fileName.endsWith(".html", true) || task.fileName.endsWith(".htm", true)
+            if (startOffset == 0L && !isExpectedHtml && respContentType.contains("text/html")) {
+                val peekBytes = response.peekBody(32 * 1024L).string()
+                when (val gate = ChallengeResolver.inspectHtmlRedirect(peekBytes, finalResolvedUrl)) {
+                    is HtmlGateOutcome.RedirectUrl -> {
+                        if (gate.resolvedUrl != sourceUrl && gate.resolvedUrl != finalResolvedUrl) {
+                            throw HtmlRedirectResolvedException(gate.resolvedUrl, gate.reason)
+                        }
+                    }
+                    is HtmlGateOutcome.BotChallenge -> {
+                        throw IOException(gate.reason)
+                    }
+                    HtmlGateOutcome.NotHtmlGate -> Unit
+                }
+            }
+
             val body = response.body ?: throw IOException("Empty response body")
             val input = body.byteStream()
             val readBuffer = ByteArray(IO_READ_CHUNK_SIZE)
 
-            // Adaptive write batching buffer to minimize Android flash FileChannel write syscalls
+            // Pooled Off-Heap Direct ByteBuffer write batching to minimize JVM heap churn & GC pauses
             val batchSize = AdaptiveBufferSizer.recommendWriteBatchBytes(
                 laneSpeedBytesPerSec = segment.lastSpeedBytesPerSec.get().coerceAtLeast(coordinator.currentSpeedBytesPerSec.get()),
                 activeLanes = activeWorkerCount.get().coerceAtLeast(1),
                 adaptiveEnabled = prefs.adaptiveBufferEnabled
             )
             coordinator.currentWriteBufferBytes.set(batchSize)
-            val writeBatch = ByteArray(batchSize)
+            val directBatch = DirectBufferPool.acquire(batchSize)
+            val effectiveBatchCap = minOf(batchSize, directBatch.capacity())
             var batchLen = 0
             var batchStartPos = startOffset
 
+            val priorityWeight = when (task.priorityEnum) {
+                QueuePriority.HIGH -> 3
+                QueuePriority.LOW -> 1
+                QueuePriority.NORMAL -> 2
+            }
+            val taskIdKey = task.id.toString()
+
             fun flushWriteBatch() {
                 if (batchLen <= 0) return
-                val bb = ByteBuffer.wrap(writeBatch, 0, batchLen)
+                directBatch.flip()
                 var writeOffset = batchStartPos
-                while (bb.hasRemaining()) {
-                    val written = channel.write(bb, writeOffset)
+                while (directBatch.hasRemaining()) {
+                    val written = channel.write(directBatch, writeOffset)
                     writeOffset += written
                 }
+                directBatch.clear()
                 segment.currentByte.addAndGet(batchLen.toLong())
                 batchStartPos += batchLen
                 batchLen = 0
@@ -1507,7 +1899,12 @@ class SlipstreamEngine(
                         break
                     }
 
-                    bandwidthLimiter.acquire(bytesRead)
+                    bandwidthLimiter.acquire(
+                        bytes = bytesRead,
+                        priorityWeight = priorityWeight,
+                        taskSpeedLimitKBps = task.speedLimitKBps,
+                        taskId = taskIdKey
+                    )
                     segment.lastProgressAtMs.set(System.currentTimeMillis())
 
                     val latestEnd = segment.endByte.get()
@@ -1530,16 +1927,16 @@ class SlipstreamEngine(
 
                         var copied = 0
                         while (copied < allowed) {
-                            val spaceLeft = writeBatch.size - batchLen
+                            val spaceLeft = effectiveBatchCap - batchLen
                             val toCopy = minOf(spaceLeft, allowed - copied)
-                            System.arraycopy(readBuffer, copied, writeBatch, batchLen, toCopy)
+                            directBatch.put(readBuffer, copied, toCopy)
                             batchLen += toCopy
                             copied += toCopy
                             val bytesInLane = (batchStartPos + batchLen) - segment.startByte
                             val flushThreshold = if (bytesInLane < FAST_INITIAL_FLUSH_LIMIT_BYTES) {
-                                minOf(writeBatch.size, FAST_INITIAL_FLUSH_CHUNK_BYTES)
+                                minOf(effectiveBatchCap, FAST_INITIAL_FLUSH_CHUNK_BYTES)
                             } else {
-                                writeBatch.size
+                                effectiveBatchCap
                             }
                             if (batchLen >= flushThreshold) {
                                 flushWriteBatch()
@@ -1554,6 +1951,7 @@ class SlipstreamEngine(
                 }
             } finally {
                 flushWriteBatch()
+                DirectBufferPool.release(directBatch)
                 segment.activeCall.set(null)
             }
 
@@ -1676,6 +2074,11 @@ class SlipstreamEngine(
         val usedMultiSocket: Boolean = false,
         val wasRangedRequest: Boolean = false
     ) : IOException("Download link expired (HTTP $statusCode)")
+
+    private class HtmlRedirectResolvedException(
+        val resolvedUrl: String,
+        val reason: String
+    ) : IOException(reason)
 
     companion object {
         private const val IO_READ_CHUNK_SIZE = 32 * 1024

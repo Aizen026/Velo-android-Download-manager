@@ -46,6 +46,9 @@ class DownloadForegroundService : Service() {
                 stopSelfCleanly()
                 return START_NOT_STICKY
             }
+            ACTION_RESUME_PENDING -> {
+                app.container.downloadEngine.resumeInterruptedAfterBoot()
+            }
             ACTION_STOP -> {
                 stopSelfCleanly()
                 return START_NOT_STICKY
@@ -201,18 +204,7 @@ class DownloadForegroundService : Service() {
     }
 
     private fun ensureNotificationChannel() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-            val channel = NotificationChannel(
-                CHANNEL_ID,
-                getString(R.string.notification_channel_downloads),
-                NotificationManager.IMPORTANCE_LOW
-            ).apply {
-                description = getString(R.string.notification_channel_desc)
-                setShowBadge(false)
-            }
-            nm.createNotificationChannel(channel)
-        }
+        ensureNotificationChannels(this)
     }
 
     private fun stopSelfCleanly() {
@@ -233,14 +225,49 @@ class DownloadForegroundService : Service() {
 
     companion object {
         private const val CHANNEL_ID = "slipstream_downloads_channel"
+        private const val CHANNEL_COMPLETED_ID = "slipstream_completed_channel"
         private const val NOTIFICATION_ID = 4021
         private const val ACTION_START = "com.example.slipstream.ACTION_START"
         private const val ACTION_STOP = "com.example.slipstream.ACTION_STOP"
         private const val ACTION_PAUSE_ALL = "com.example.slipstream.ACTION_PAUSE_ALL"
+        private const val ACTION_RESUME_PENDING = "com.example.slipstream.ACTION_RESUME_PENDING"
+
+        private fun ensureNotificationChannels(context: Context) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                val activeChannel = NotificationChannel(
+                    CHANNEL_ID,
+                    context.getString(R.string.notification_channel_downloads),
+                    NotificationManager.IMPORTANCE_LOW
+                ).apply {
+                    description = context.getString(R.string.notification_channel_desc)
+                    setShowBadge(false)
+                }
+                val completedChannel = NotificationChannel(
+                    CHANNEL_COMPLETED_ID,
+                    "Completed Transfers",
+                    NotificationManager.IMPORTANCE_DEFAULT
+                ).apply {
+                    description = "Alerts when downloads finish with quick Open and Share actions"
+                    setShowBadge(true)
+                }
+                nm.createNotificationChannel(activeChannel)
+                nm.createNotificationChannel(completedChannel)
+            }
+        }
 
         fun startService(context: Context) {
             val intent = Intent(context, DownloadForegroundService::class.java).apply {
                 action = ACTION_START
+            }
+            runCatching {
+                ContextCompat.startForegroundService(context, intent)
+            }
+        }
+
+        fun startResumePending(context: Context) {
+            val intent = Intent(context, DownloadForegroundService::class.java).apply {
+                action = ACTION_RESUME_PENDING
             }
             runCatching {
                 ContextCompat.startForegroundService(context, intent)
@@ -253,6 +280,69 @@ class DownloadForegroundService : Service() {
                     action = ACTION_STOP
                 }
                 runCatching { context.startService(intent) }
+            }
+        }
+
+        fun showCompletionNotification(
+            context: Context,
+            taskId: String,
+            fileName: String,
+            mimeType: String,
+            exportedUri: String?,
+            sizeBytes: Long,
+            extractedSummary: String? = null
+        ) {
+            runCatching {
+                ensureNotificationChannels(context)
+                val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                val notifId = 5000 + (taskId.hashCode() and 0x7FFF)
+
+                val appOpenIntent = Intent(context, MainActivity::class.java).apply {
+                    flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+                }
+                val defaultContentPending = PendingIntent.getActivity(
+                    context,
+                    notifId,
+                    appOpenIntent,
+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                )
+
+                val sizeText = if (sizeBytes > 0L) Formatters.formatBytes(sizeBytes) else "Saved"
+                val subtitle = buildString {
+                    append("$sizeText • Saved to Downloads/Velo")
+                    if (!extractedSummary.isNullOrBlank()) {
+                        append(" • $extractedSummary")
+                    }
+                }
+
+                val builder = NotificationCompat.Builder(context, CHANNEL_COMPLETED_ID)
+                    .setSmallIcon(android.R.drawable.stat_sys_download_done)
+                    .setContentTitle(fileName)
+                    .setContentText(subtitle)
+                    .setAutoCancel(true)
+                    .setContentIntent(defaultContentPending)
+
+                if (!exportedUri.isNullOrBlank()) {
+                    val openFileIntent = StorageExporter.buildOpenIntent(exportedUri, mimeType)
+                    val openPending = PendingIntent.getActivity(
+                        context,
+                        notifId + 1,
+                        openFileIntent,
+                        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                    )
+                    val shareIntent = StorageExporter.buildShareIntent(exportedUri, fileName, mimeType)
+                    val sharePending = PendingIntent.getActivity(
+                        context,
+                        notifId + 2,
+                        shareIntent,
+                        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                    )
+                    builder.setContentIntent(openPending)
+                    builder.addAction(android.R.drawable.ic_menu_view, "Open", openPending)
+                    builder.addAction(android.R.drawable.ic_menu_share, "Share", sharePending)
+                }
+
+                nm.notify(notifId, builder.build())
             }
         }
     }

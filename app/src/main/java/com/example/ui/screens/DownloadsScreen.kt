@@ -120,6 +120,7 @@ fun DownloadsScreen(
     onResumeAll: () -> Unit,
     onDeleteTask: (Long) -> Unit,
     onSetPriority: (Long, QueuePriority) -> Unit,
+    onUpdateLaneConfig: (Long, LaneMode, Int, Boolean, Int) -> Unit,
     onRefreshUrl: (Long, String) -> Unit,
     onUpdateMirrors: (Long, String) -> Unit,
     onVerifyChecksum: (Long, String) -> Unit,
@@ -232,6 +233,9 @@ fun DownloadsScreen(
                             onResume = { onResumeTask(selectedTask.task.id) },
                             onDelete = { onDeleteTask(selectedTask.task.id) },
                             onSetPriority = { onSetPriority(selectedTask.task.id, it) },
+                            onUpdateLaneConfig = { mode, lanes, safe, speed ->
+                                onUpdateLaneConfig(selectedTask.task.id, mode, lanes, safe, speed)
+                            },
                             onRefreshUrl = { onRefreshUrl(selectedTask.task.id, it) },
                             onUpdateMirrors = { onUpdateMirrors(selectedTask.task.id, it) },
                             onVerifyChecksum = { onVerifyChecksum(selectedTask.task.id, it) },

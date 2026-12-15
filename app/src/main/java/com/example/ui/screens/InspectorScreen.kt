@@ -1,10 +1,13 @@
 package com.example.ui.screens
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -20,6 +23,8 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Bolt
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.Key
@@ -27,20 +32,26 @@ import androidx.compose.material.icons.filled.OpenInNew
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Remove
 import androidx.compose.material.icons.filled.Share
+import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material.icons.filled.Verified
 import androidx.compose.material3.Button
 import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.FilledTonalIconButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -60,9 +71,11 @@ import com.example.data.model.DownloadStatus
 import com.example.data.model.DownloadTaskWithSegments
 import com.example.data.model.Formatters
 import com.example.data.model.HostLimitEntity
+import com.example.data.model.LaneMode
 import com.example.data.model.QueuePriority
 import com.example.data.model.SegmentStatus
 import com.example.engine.LiveSegmentSnapshot
+import com.example.engine.SegmentPlanner
 import com.example.engine.TaskTelemetry
 import com.example.ui.components.GlassCard
 import com.example.ui.components.MinimalHairlineDivider
@@ -74,6 +87,9 @@ import com.example.ui.theme.StreamMonoLarge
 import com.example.ui.theme.StreamMonoMedium
 import com.example.ui.theme.StreamMonoSmall
 
+private val PER_TASK_SPEED_PRESETS = listOf(0, 512, 1024, 2048, 5120, 10240)
+
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun InspectorContent(
     item: DownloadTaskWithSegments,
@@ -85,6 +101,7 @@ fun InspectorContent(
     onResume: () -> Unit,
     onDelete: () -> Unit,
     onSetPriority: (QueuePriority) -> Unit,
+    onUpdateLaneConfig: (LaneMode, Int, Boolean, Int) -> Unit,
     onRefreshUrl: (String) -> Unit,
     onUpdateMirrors: (String) -> Unit,
     onVerifyChecksum: (String) -> Unit,
@@ -121,6 +138,16 @@ fun InspectorContent(
     var refreshUrlDraft by remember(task.id, task.url) { mutableStateOf(task.url) }
     var mirrorsDraft by remember(task.id, task.mirrorUrlsSerialized) {
         mutableStateOf(task.mirrorUrlsSerialized)
+    }
+    var draftLaneMode by remember(task.id, task.laneMode) { mutableStateOf(task.laneModeEnum) }
+    var draftLaneCount by remember(task.id, task.requestedConnections) {
+        mutableIntStateOf(task.requestedConnections.coerceIn(1, SegmentPlanner.MAX_USER_LANES))
+    }
+    var draftSafeSwitch by remember(task.id, task.safeSwitchEnabled) {
+        mutableStateOf(task.safeSwitchEnabled)
+    }
+    var draftSpeedLimitKBps by remember(task.id, task.speedLimitKBps) {
+        mutableIntStateOf(task.speedLimitKBps)
     }
 
     val segmentsForDisplay: List<LiveSegmentSnapshot> = telemetry?.liveSegments?.takeIf { it.isNotEmpty() }
@@ -419,6 +446,177 @@ fun InspectorContent(
             }
         }
 
+        // 2b. Live Per-Task Lane Switching & Speed Cap
+        if (status != DownloadStatus.COMPLETED) {
+            item(key = "live_lane_controls") {
+                val hasChanges = draftLaneMode != task.laneModeEnum ||
+                    draftLaneCount != task.requestedConnections ||
+                    draftSafeSwitch != task.safeSwitchEnabled ||
+                    draftSpeedLimitKBps != task.speedLimitKBps
+                GlassCard(cornerRadius = 16.dp, contentPadding = PaddingValues(16.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Icon(
+                                imageVector = Icons.Default.Bolt,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(Modifier.width(8.dp))
+                            Text(text = "Live Lane & Speed Controls", style = MaterialTheme.typography.titleMedium)
+                        }
+                        StreamPillBadge(
+                            text = if (draftLaneMode == LaneMode.SINGLE_FIXED) "1 FIXED" else "${draftLaneMode.shortLabel} $draftLaneCount",
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                    }
+                    Spacer(Modifier.height(10.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        LaneMode.entries.forEach { mode ->
+                            val selected = draftLaneMode == mode
+                            Surface(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(48.dp)
+                                    .testTag("inspector_lane_mode_${mode.key}"),
+                                shape = RoundedCornerShape(10.dp),
+                                color = if (selected) MaterialTheme.colorScheme.primaryContainer else Color.Transparent,
+                                border = BorderStroke(
+                                    1.dp,
+                                    if (selected) MaterialTheme.colorScheme.primary else glass.glassBorder
+                                ),
+                                onClick = {
+                                    draftLaneMode = mode
+                                    if (mode != LaneMode.SINGLE_FIXED && draftLaneCount < 2) {
+                                        draftLaneCount = 4
+                                    }
+                                }
+                            ) {
+                                Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(horizontal = 4.dp)) {
+                                    Text(
+                                        text = mode.label,
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    if (draftLaneMode != LaneMode.SINGLE_FIXED) {
+                        Spacer(Modifier.height(10.dp))
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = if (draftLaneMode == LaneMode.FIXED_CUSTOM) "Fixed Lanes" else "Max Gradual Cap",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                FilledTonalIconButton(
+                                    onClick = { draftLaneCount = (draftLaneCount - 1).coerceAtLeast(1) },
+                                    enabled = draftLaneCount > 1,
+                                    modifier = Modifier.size(48.dp)
+                                ) {
+                                    Icon(Icons.Default.Remove, contentDescription = "Decrease lanes")
+                                }
+                                Text(
+                                    text = "$draftLaneCount",
+                                    style = StreamMonoMedium,
+                                    color = MaterialTheme.colorScheme.onSurface
+                                )
+                                FilledTonalIconButton(
+                                    onClick = { draftLaneCount = (draftLaneCount + 1).coerceAtMost(SegmentPlanner.MAX_USER_LANES) },
+                                    enabled = draftLaneCount < SegmentPlanner.MAX_USER_LANES,
+                                    modifier = Modifier.size(48.dp)
+                                ) {
+                                    Icon(Icons.Default.Add, contentDescription = "Increase lanes")
+                                }
+                            }
+                        }
+                    }
+
+                    Spacer(Modifier.height(8.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Shield,
+                            contentDescription = null,
+                            tint = if (draftSafeSwitch) glass.success else MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Text(
+                            text = "Safe Switch (Anti-Block)",
+                            style = MaterialTheme.typography.bodyMedium,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Switch(
+                            checked = draftSafeSwitch,
+                            onCheckedChange = { draftSafeSwitch = it },
+                            modifier = Modifier.testTag("inspector_safe_switch_toggle")
+                        )
+                    }
+
+                    Spacer(Modifier.height(8.dp))
+                    Text(
+                        text = "Per-Task Speed Cap: ${Formatters.formatSpeedCapKBps(draftSpeedLimitKBps)}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Spacer(Modifier.height(6.dp))
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        PER_TASK_SPEED_PRESETS.forEach { preset ->
+                            FilterChip(
+                                selected = draftSpeedLimitKBps == preset,
+                                onClick = { draftSpeedLimitKBps = preset },
+                                label = { Text(Formatters.formatSpeedCapKBps(preset), style = MaterialTheme.typography.labelSmall) }
+                            )
+                        }
+                    }
+
+                    Spacer(Modifier.height(10.dp))
+                    Button(
+                        onClick = {
+                            onUpdateLaneConfig(
+                                draftLaneMode,
+                                if (draftLaneMode == LaneMode.SINGLE_FIXED) 1 else draftLaneCount,
+                                draftSafeSwitch,
+                                draftSpeedLimitKBps
+                            )
+                        },
+                        enabled = hasChanges,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(48.dp)
+                            .testTag("inspector_apply_lanes_button")
+                    ) {
+                        Text(if (status == DownloadStatus.DOWNLOADING) "Apply Live (Zero Data Loss)" else "Save Lane & Speed Settings")
+                    }
+                }
+            }
+        }
+
         // 3. Complete File Intelligence Card
         item(key = "file_intelligence") {
             GlassCard(cornerRadius = 16.dp, contentPadding = PaddingValues(16.dp)) {
@@ -427,10 +625,17 @@ fun InspectorContent(
                 DiagnosticRow("File Name", task.fileName)
                 DiagnosticRow("Extension / Category", "${task.fileExtension.ifBlank { "—" }} · ${task.categoryEnum.label}")
                 DiagnosticRow("MIME Type", task.mimeType)
+                if (task.isStreamManifest) {
+                    DiagnosticRow("Transfer Engine", "Parallel HLS / MPEG-DASH Stream")
+                }
                 DiagnosticRow("Formatted Size", Formatters.formatBytes(task.totalBytes))
                 DiagnosticRow("Exact Bytes", Formatters.formatExactBytes(task.totalBytes))
                 DiagnosticRow("Downloaded Bytes", Formatters.formatExactBytes(downloaded))
                 DiagnosticRow("Destination", if (task.exportedUri != null) "Downloads/Velo/${task.fileName}" else "Staging (in progress)")
+                if (!task.extractedPath.isNullOrBlank()) {
+                    DiagnosticRow("Auto-Extracted To", task.extractedPath)
+                }
+                DiagnosticRow("Per-Task Speed Cap", Formatters.formatSpeedCapKBps(task.speedLimitKBps))
                 DiagnosticRow("Pre-Allocated Extents", if (task.preAllocated) "Yes (sparse-safe)" else "Dynamic")
                 DiagnosticRow("Created", Formatters.formatTimestamp(task.createdAt))
                 DiagnosticRow("Last Updated", Formatters.formatTimestamp(task.updatedAt))

@@ -119,7 +119,7 @@ enum class DownloadCategory(val label: String) {
             val ext = fileName.substringAfterLast('.', "").lowercase(Locale.US)
             val mime = mimeType?.lowercase(Locale.US).orEmpty()
             return when {
-                mime.startsWith("video/") || ext in setOf("mp4", "mkv", "webm", "mov", "avi", "m4v", "ts", "m3u8") -> VIDEO
+                mime.startsWith("video/") || ext in setOf("mp4", "mkv", "webm", "mov", "avi", "m4v", "ts", "m3u8", "mpd") -> VIDEO
                 mime.startsWith("audio/") || ext in setOf("mp3", "flac", "wav", "aac", "ogg", "m4a", "opus") -> AUDIO
                 ext in setOf("zip", "rar", "7z", "tar", "gz", "bz2", "xz", "iso", "dmg", "img") ||
                     mime.contains("zip") || mime.contains("compressed") || mime.contains("tar") -> ARCHIVES
@@ -174,6 +174,10 @@ data class DownloadTaskEntity(
     val checksumStatus: String = ChecksumStatus.NONE.name,
     val preAllocated: Boolean = false,
     val autoPausedReason: String? = null,
+    val speedLimitKBps: Int = 0,
+    val autoExtract: Boolean = false,
+    val isStreamManifest: Boolean = false,
+    val extractedPath: String? = null,
     val createdAt: Long = System.currentTimeMillis(),
     val updatedAt: Long = System.currentTimeMillis()
 ) {

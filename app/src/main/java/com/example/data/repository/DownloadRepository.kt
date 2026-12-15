@@ -22,6 +22,15 @@ class DownloadRepository(private val dao: DownloadDao) {
 
     suspend fun getAutoPausedTasks(): List<DownloadTaskEntity> = dao.getAutoPausedTasks()
 
+    suspend fun getBootResumableTasks(): List<DownloadTaskEntity> = dao.getBootResumableTasks()
+
+    suspend fun findDuplicateCandidates(
+        url: String,
+        eTag: String?,
+        fileName: String,
+        totalBytes: Long
+    ): List<DownloadTaskEntity> = dao.findDuplicateCandidates(url, eTag, fileName, totalBytes)
+
     suspend fun insertTask(task: DownloadTaskEntity): Long = dao.insertTask(task)
 
     suspend fun updateTask(task: DownloadTaskEntity) = dao.updateTask(task)
@@ -72,7 +81,19 @@ class DownloadRepository(private val dao: DownloadDao) {
         checksumStatus: String
     ) = dao.updateTaskChecksum(taskId, expectedChecksum, sha256, md5, checksumStatus)
 
-    suspend fun pauseOrphanedTasksOnStartup() = dao.pauseOrphanedTasksOnStartup()
+    suspend fun updateTaskLaneSettings(
+        taskId: Long,
+        laneMode: String,
+        requestedConnections: Int,
+        safeSwitchEnabled: Boolean,
+        speedLimitKBps: Int
+    ) = dao.updateTaskLaneSettings(taskId, laneMode, requestedConnections, safeSwitchEnabled, speedLimitKBps)
+
+    suspend fun updateTaskExtractedPath(taskId: Long, extractedPath: String?) =
+        dao.updateTaskExtractedPath(taskId, extractedPath)
+
+    suspend fun pauseOrphanedTasksOnStartup(autoPausedReason: String? = "Interrupted by restart") =
+        dao.pauseOrphanedTasksOnStartup(autoPausedReason = autoPausedReason)
 
     suspend fun deleteTaskById(taskId: Long) = dao.deleteTaskById(taskId)
 

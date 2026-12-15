@@ -49,14 +49,23 @@ object RetryAfterParser {
 }
 
 /**
- * Shared token-bucket bandwidth limiter for optional speed capping.
+ * Shared token-bucket bandwidth limiter supporting:
+ * 1) Global speed cap with priority-weighted sharing (HIGH=3x, NORMAL=2x, LOW=1x).
+ * 2) Independent per-task speed caps (KB/s) so a single background download can be throttled
+ *    without slowing down high-priority transfers.
  */
 class BandwidthLimiter {
-    private val mutex = Mutex()
+    private val globalMutex = Mutex()
     @Volatile
     private var limitBytesPerSec: Long = 0L
     private var availableTokens: Double = 0.0
     private var lastRefillMs: Long = System.currentTimeMillis()
+
+    private class TaskBucket(var lastRefillMs: Long = System.currentTimeMillis(), var tokens: Double = 0.0) {
+        val mutex = Mutex()
+    }
+
+    private val taskBuckets = java.util.concurrent.ConcurrentHashMap<String, TaskBucket>()
 
     fun updateLimitKBps(kbps: Int) {
         val newLimit = if (kbps <= 0) 0L else kbps.toLong() * 1024L
@@ -66,19 +75,59 @@ class BandwidthLimiter {
         }
     }
 
-    suspend fun acquire(bytes: Int) {
-        val rate = limitBytesPerSec
-        if (rate <= 0L || bytes <= 0) return
+    fun clearTaskBucket(taskId: String) {
+        taskBuckets.remove(taskId)
+    }
 
+    suspend fun acquire(
+        bytes: Int,
+        priorityWeight: Int = 2,
+        taskSpeedLimitKBps: Int = 0,
+        taskId: String? = null
+    ) {
+        if (bytes <= 0) return
+
+        // 1. Per-task speed cap (if configured)
+        if (taskSpeedLimitKBps > 0 && !taskId.isNullOrBlank()) {
+            val taskRate = taskSpeedLimitKBps.toLong() * 1024L
+            val bucket = taskBuckets.computeIfAbsent(taskId) { TaskBucket() }
+            var taskSleepMs = 0L
+            bucket.mutex.withLock {
+                val now = System.currentTimeMillis()
+                val elapsedSec = ((now - bucket.lastRefillMs).coerceAtLeast(0L)) / 1000.0
+                bucket.lastRefillMs = now
+                bucket.tokens = min(taskRate.toDouble(), bucket.tokens + elapsedSec * taskRate.toDouble())
+                bucket.tokens -= bytes.toDouble()
+                if (bucket.tokens < 0.0) {
+                    taskSleepMs = ((-bucket.tokens / taskRate.toDouble()) * 1000.0).toLong().coerceIn(5L, 1000L)
+                }
+            }
+            if (taskSleepMs > 0L) {
+                delay(taskSleepMs)
+            }
+        }
+
+        // 2. Global speed cap with weighted priority scheduling (HIGH waits less than LOW)
+        val rate = limitBytesPerSec
+        if (rate <= 0L) return
+
+        val weight = priorityWeight.coerceIn(1, 3)
         var sleepMs = 0L
-        mutex.withLock {
+        globalMutex.withLock {
             val now = System.currentTimeMillis()
             val elapsedSec = ((now - lastRefillMs).coerceAtLeast(0L)) / 1000.0
             lastRefillMs = now
             availableTokens = min(rate.toDouble(), availableTokens + elapsedSec * rate.toDouble())
             availableTokens -= bytes.toDouble()
             if (availableTokens < 0.0) {
-                sleepMs = ((-availableTokens / rate.toDouble()) * 1000.0).toLong().coerceIn(5L, 1000L)
+                val rawSleep = (-availableTokens / rate.toDouble()) * 1000.0
+                // Scale wait inversely by priority weight: HIGH (3) ~0.65x, NORMAL (2) ~1.0x, LOW (1) ~1.5x
+                val priorityFactor = when (weight) {
+                    3 -> 0.65
+                    1 -> 1.50
+                    else -> 1.0
+                }
+                sleepMs = (rawSleep * priorityFactor).toLong().coerceIn(5L, 1200L)
             }
         }
         if (sleepMs > 0L) {

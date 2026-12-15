@@ -4,13 +4,20 @@ import android.app.Application
 import com.example.data.db.SlipstreamDatabase
 import com.example.data.prefs.PreferencesRepository
 import com.example.data.repository.DownloadRepository
+import com.example.engine.AdaptiveBdpSocketFactory
+import com.example.engine.ConnectionWarmer
+import com.example.engine.DohAndEdgeRacingDns
+import com.example.engine.DynamicProxyAuthenticator
+import com.example.engine.DynamicProxySelector
 import com.example.engine.HostLimitsGuard
 import com.example.engine.HttpProbeClient
-import com.example.engine.ResilientDns
 import com.example.engine.SlipstreamEngine
+import com.example.engine.ThermalGuard
+import com.example.engine.WebViewBridgeCookieJar
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import okhttp3.ConnectionPool
 import okhttp3.Dispatcher
@@ -23,9 +30,20 @@ class AppContainer(application: Application) {
     val downloadRepository: DownloadRepository = DownloadRepository(database.downloadDao())
     val preferencesRepository: PreferencesRepository = PreferencesRepository(application)
 
-    /** Primary HTTP/2 + HTTP/1.1 client used for fast probes and optional multiplexed transfers. */
+    val dohEdgeDns: DohAndEdgeRacingDns = DohAndEdgeRacingDns()
+    val bdpSocketFactory: AdaptiveBdpSocketFactory = AdaptiveBdpSocketFactory()
+    val proxySelector: DynamicProxySelector = DynamicProxySelector()
+    val proxyAuthenticator: DynamicProxyAuthenticator = DynamicProxyAuthenticator(proxySelector)
+    val cookieJar: WebViewBridgeCookieJar = WebViewBridgeCookieJar()
+    val thermalGuard: ThermalGuard = ThermalGuard(application)
+
+    /** Primary HTTP/2 + HTTP/1.1 client with DoH/Edge Racing, BDP tuning, Proxy, and WebView Cookie Bridge. */
     val okHttpClient: OkHttpClient = OkHttpClient.Builder()
-        .dns(ResilientDns)
+        .dns(dohEdgeDns)
+        .socketFactory(bdpSocketFactory)
+        .proxySelector(proxySelector)
+        .proxyAuthenticator(proxyAuthenticator)
+        .cookieJar(cookieJar)
         .protocols(listOf(Protocol.HTTP_2, Protocol.HTTP_1_1))
         .dispatcher(
             Dispatcher().apply {
@@ -48,7 +66,11 @@ class AppContainer(application: Application) {
      * TCP socket, eliminating single-socket HTTP/2 head-of-line blocking under mobile packet loss.
      */
     val multiSocketTransferClient: OkHttpClient = OkHttpClient.Builder()
-        .dns(ResilientDns)
+        .dns(dohEdgeDns)
+        .socketFactory(bdpSocketFactory)
+        .proxySelector(proxySelector)
+        .proxyAuthenticator(proxyAuthenticator)
+        .cookieJar(cookieJar)
         .protocols(listOf(Protocol.HTTP_1_1))
         .dispatcher(
             Dispatcher().apply {
@@ -65,6 +87,7 @@ class AppContainer(application: Application) {
         .followSslRedirects(true)
         .build()
 
+    val connectionWarmer: ConnectionWarmer = ConnectionWarmer(okHttpClient, dohEdgeDns)
     val probeClient: HttpProbeClient = HttpProbeClient(okHttpClient)
     val hostLimitsGuard: HostLimitsGuard = HostLimitsGuard(downloadRepository)
     val downloadEngine: SlipstreamEngine = SlipstreamEngine(
@@ -74,7 +97,11 @@ class AppContainer(application: Application) {
         probeClient = probeClient,
         repository = downloadRepository,
         hostLimitsGuard = hostLimitsGuard,
-        preferencesRepository = preferencesRepository
+        preferencesRepository = preferencesRepository,
+        thermalGuard = thermalGuard,
+        bdpSocketFactory = bdpSocketFactory,
+        dohEdgeDns = dohEdgeDns,
+        connectionWarmer = connectionWarmer
     )
 }
 
@@ -87,8 +114,31 @@ class SlipstreamApplication : Application() {
     override fun onCreate() {
         super.onCreate()
         container = AppContainer(this)
+
+        // Live-sync network engine preferences (DoH, Edge Racing, BDP, Proxy, Cookie Bridge)
         appScope.launch {
-            container.downloadRepository.pauseOrphanedTasksOnStartup()
+            container.preferencesRepository.preferencesFlow.collect { prefs ->
+                val dnsChanged = container.dohEdgeDns.dohProvider != prefs.dohProvider
+                container.dohEdgeDns.dohProvider = prefs.dohProvider
+                container.dohEdgeDns.edgeRacingEnabled = prefs.edgeRacingEnabled
+                if (dnsChanged) {
+                    container.dohEdgeDns.clearCache()
+                }
+                container.bdpSocketFactory.bdpTuningEnabled = prefs.bdpSocketTuningEnabled
+                container.cookieJar.syncEnabled = prefs.cookieSyncEnabled
+                container.proxySelector.config = prefs.toDynamicProxyConfig()
+            }
+        }
+
+        // Recover any interrupted downloads cleanly on startup
+        appScope.launch {
+            val prefs = container.preferencesRepository.preferencesFlow.first()
+            container.downloadRepository.pauseOrphanedTasksOnStartup(
+                autoPausedReason = if (prefs.autoResumeOnBoot) "Interrupted by restart" else null
+            )
+            if (prefs.autoResumeOnBoot) {
+                container.downloadEngine.resumeInterruptedAfterBoot()
+            }
         }
     }
 }

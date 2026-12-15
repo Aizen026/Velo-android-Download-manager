@@ -42,6 +42,7 @@ import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Language
 import androidx.compose.material.icons.filled.Radar
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material.icons.filled.WarningAmber
 import androidx.compose.material3.Badge
 import androidx.compose.material3.BadgedBox
@@ -104,12 +105,29 @@ private val QUICK_BOOKMARKS = listOf(
     GrabberBookmark("GitHub Releases", "Open-source binaries & archives", "https://github.com/explore")
 )
 
+private val AD_AND_TRACKER_DOMAINS = setOf(
+    "doubleclick.net", "googlesyndication.com", "googleadservices.com", "adservice.google.com",
+    "pagead2.googlesyndication.com", "adnxs.com", "popads.net", "popcash.net", "propellerads.com",
+    "exoclick.com", "juicyads.com", "taboola.com", "outbrain.com", "mgid.com", "revcontent.com",
+    "criteo.com", "rubiconproject.com", "pubmatic.com", "openx.net", "amazon-adsystem.com",
+    "adsterra.com", "hilltopads.net", "onclickalgo.com", "adskeeper.com", "trafficjunky.net",
+    "zedo.com", "adcolony.com", "unityads.unity3d.com", "scorecardresearch.com", "quantserve.com"
+)
+
+private fun isBlockedAdHost(host: String?): Boolean {
+    val h = host?.lowercase(Locale.US)?.trim() ?: return false
+    if (h.isEmpty()) return false
+    return AD_AND_TRACKER_DOMAINS.any { domain -> h == domain || h.endsWith(".$domain") }
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @SuppressLint("SetJavaScriptEnabled")
 @Composable
 fun GrabberScreen(
     state: GrabberUiState,
     userAgent: String,
+    adBlockEnabled: Boolean,
+    onToggleAdBlock: (Boolean) -> Unit,
     onAddressInputChange: (String) -> Unit,
     onNavigateTo: (String) -> Unit,
     onPageUpdate: (url: String?, title: String?, loading: Boolean, progress: Int) -> Unit,
@@ -125,6 +143,7 @@ fun GrabberScreen(
     val latestOnPageUpdate by rememberUpdatedState(onPageUpdate)
     val latestOnResourceCaptured by rememberUpdatedState(onResourceCaptured)
     val latestOnSendToQueue by rememberUpdatedState(onSendToQueue)
+    val latestAdBlockEnabled by rememberUpdatedState(adBlockEnabled)
 
     var webViewRef by remember { mutableStateOf<WebView?>(null) }
     var lastLoadedUrl by remember { mutableStateOf("") }
@@ -205,6 +224,20 @@ fun GrabberScreen(
                         }
                     }
                 )
+
+                // Built-in Ad & Popup Blocker Toggle
+                IconButton(
+                    onClick = { onToggleAdBlock(!adBlockEnabled) },
+                    modifier = Modifier
+                        .size(44.dp)
+                        .testTag("grabber_adblock_toggle")
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Shield,
+                        contentDescription = if (adBlockEnabled) "Ad blocker active" else "Ad blocker paused",
+                        tint = if (adBlockEnabled) glass.success else MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
 
                 // Detected Resources Radar Button
                 FilledTonalIconButton(
@@ -480,7 +513,15 @@ fun GrabberScreen(
                                                 view: WebView?,
                                                 request: WebResourceRequest?
                                             ): WebResourceResponse? {
-                                                val reqUrl = request?.url?.toString()
+                                                val reqUri = request?.url
+                                                val reqUrl = reqUri?.toString()
+                                                if (latestAdBlockEnabled && isBlockedAdHost(reqUri?.host)) {
+                                                    return WebResourceResponse(
+                                                        "text/plain",
+                                                        "utf-8",
+                                                        java.io.ByteArrayInputStream(ByteArray(0))
+                                                    )
+                                                }
                                                 if (!reqUrl.isNullOrBlank()) {
                                                     val ref = request.requestHeaders?.get("Referer") ?: state.currentUrl
                                                     val detected = detectDownloadableUrl(reqUrl, "Network Sniff", ref)

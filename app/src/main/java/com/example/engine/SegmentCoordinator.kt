@@ -116,7 +116,7 @@ internal class SegmentCoordinator(
     @Volatile
     var lastError: String? = null
 
-    suspend fun claimOrStealNextSegment(): MutableSegmentState? = mutex.withLock {
+    suspend fun claimOrStealNextSegment(thiefSpeedBytesPerSec: Long = 0L): MutableSegmentState? = mutex.withLock {
         val pending = segments.firstOrNull { it.status == SegmentStatus.PENDING }
         if (pending != null) {
             pending.status = SegmentStatus.ACTIVE
@@ -145,7 +145,17 @@ internal class SegmentCoordinator(
         }
         if (remaining < minSplitThreshold) return@withLock null
 
-        val splitPoint = victimCur + (remaining / 2L)
+        // Speed-weighted proportional splitting: if the finishing lane is faster than the victim,
+        // it steals a proportionally larger tail (up to 75%) so both finish simultaneously.
+        val victimSpeed = victim.lastSpeedBytesPerSec.get()
+        val victimKeepFraction = if (thiefSpeedBytesPerSec > 64_000L && victimSpeed > 16_000L) {
+            (victimSpeed.toDouble() / (victimSpeed + thiefSpeedBytesPerSec).toDouble())
+                .coerceIn(0.25, 0.75)
+        } else {
+            0.5
+        }
+        val victimKeepBytes = (remaining * victimKeepFraction).toLong().coerceIn(64L * 1024L, remaining - 64L * 1024L)
+        val splitPoint = victimCur + victimKeepBytes
         if (splitPoint <= victimCur || splitPoint >= victimEnd) return@withLock null
 
         victim.endByte.set(splitPoint)

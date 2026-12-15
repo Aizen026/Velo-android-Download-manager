@@ -28,16 +28,23 @@ import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.RestartAlt
 import androidx.compose.material.icons.filled.SettingsBrightness
 import androidx.compose.material.icons.filled.Storage
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material3.Button
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -45,6 +52,8 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.R
@@ -54,6 +63,9 @@ import com.example.data.model.LaneMode
 import com.example.data.model.UserAgentProfile
 import com.example.data.prefs.AppPreferences
 import com.example.engine.DeviceEnvironmentState
+import com.example.engine.DohProvider
+import com.example.engine.ProxyType
+import com.example.engine.ThermalState
 import com.example.ui.components.GlassCard
 import com.example.ui.components.MinimalHairlineDivider
 import com.example.ui.components.StreamPillBadge
@@ -71,6 +83,7 @@ fun SettingsScreen(
     preferences: AppPreferences,
     hostLimits: List<HostLimitEntity>,
     deviceEnv: DeviceEnvironmentState,
+    thermalState: ThermalState,
     onThemeModeChange: (ThemeMode) -> Unit,
     onAccentChange: (AccentPreset) -> Unit,
     onDefaultConnectionsChange: (Int) -> Unit,
@@ -92,6 +105,17 @@ fun SettingsScreen(
     onAdaptiveLaneAimdChange: (Boolean) -> Unit,
     onDefaultLaneModeChange: (LaneMode) -> Unit,
     onSafeSwitchChange: (Boolean) -> Unit,
+    onDohProviderChange: (DohProvider) -> Unit,
+    onEdgeRacingChange: (Boolean) -> Unit,
+    onBdpSocketTuningChange: (Boolean) -> Unit,
+    onMirrorSwarmingChange: (Boolean) -> Unit,
+    onThermalGuardChange: (Boolean) -> Unit,
+    onAutoResumeOnBootChange: (Boolean) -> Unit,
+    onAutoExtractArchivesChange: (Boolean) -> Unit,
+    onCategorySubfoldersChange: (Boolean) -> Unit,
+    onCookieSyncChange: (Boolean) -> Unit,
+    onGrabberAdBlockChange: (Boolean) -> Unit,
+    onProxyConfigChange: (ProxyType, String, Int, String, String, String) -> Unit,
     onResetHostLimit: (String) -> Unit,
     onClearAllHostLimits: () -> Unit,
     modifier: Modifier = Modifier
@@ -100,6 +124,13 @@ fun SettingsScreen(
     val currentSpeedStepIndex = SPEED_CAP_STEPS_KBPS
         .indexOfFirst { it >= preferences.speedLimitKBps }
         .let { if (it < 0) SPEED_CAP_STEPS_KBPS.lastIndex else it }
+
+    var proxyTypeDraft by remember(preferences.proxyType) { mutableStateOf(preferences.proxyType) }
+    var proxyHostDraft by remember(preferences.proxyHost) { mutableStateOf(preferences.proxyHost) }
+    var proxyPortDraft by remember(preferences.proxyPort) { mutableStateOf(preferences.proxyPort.toString()) }
+    var proxyUserDraft by remember(preferences.proxyUsername) { mutableStateOf(preferences.proxyUsername) }
+    var proxyPassDraft by remember(preferences.proxyPassword) { mutableStateOf(preferences.proxyPassword) }
+    var proxyBypassDraft by remember(preferences.proxyBypassHosts) { mutableStateOf(preferences.proxyBypassHosts) }
 
     LazyColumn(
         modifier = modifier
@@ -489,10 +520,223 @@ fun SettingsScreen(
                 MinimalHairlineDivider()
                 MinimalSettingToggle(
                     title = "Auto SHA-256 & MD5 Checksums",
-                    subtitle = "Verify file integrity automatically before publishing",
+                    subtitle = "Verify integrity & auto-heal multi-lane mismatches before publishing",
                     checked = preferences.autoChecksumEnabled,
                     onCheckedChange = onAutoChecksumChange
                 )
+                MinimalHairlineDivider()
+                MinimalSettingToggle(
+                    title = "Thermal & Battery Auto-Scaling",
+                    subtitle = "Device status: ${thermalState.summaryLabel} — caps lanes safely when hot or low battery",
+                    checked = preferences.thermalGuardEnabled,
+                    onCheckedChange = onThermalGuardChange,
+                    testTag = "toggle_thermal_guard"
+                )
+                MinimalHairlineDivider()
+                MinimalSettingToggle(
+                    title = "Auto-Resume After Reboot",
+                    subtitle = "Restore active downloads automatically after app restart or device reboot",
+                    checked = preferences.autoResumeOnBoot,
+                    onCheckedChange = onAutoResumeOnBootChange,
+                    testTag = "toggle_boot_resume"
+                )
+                MinimalHairlineDivider()
+                MinimalSettingToggle(
+                    title = "Category Subfolders",
+                    subtitle = "Sort completed files into Downloads/Velo/Video, Apps, Archives, Docs",
+                    checked = preferences.categorySubfoldersEnabled,
+                    onCheckedChange = onCategorySubfoldersChange,
+                    testTag = "toggle_category_subfolders"
+                )
+                MinimalHairlineDivider()
+                MinimalSettingToggle(
+                    title = "Auto-Extract ZIP Archives",
+                    subtitle = "Safely unpack .zip downloads right after completion (Zip-Slip protected)",
+                    checked = preferences.autoExtractArchives,
+                    onCheckedChange = onAutoExtractArchivesChange,
+                    testTag = "toggle_auto_extract"
+                )
+            }
+        }
+
+        // 3b. DNS-over-HTTPS, Edge Racing, BDP & Mirror Swarming
+        item(key = "advanced_network_engine") {
+            GlassCard(cornerRadius = 16.dp, contentPadding = PaddingValues(16.dp)) {
+                Text(text = "DNS, Edge Racing & Swarming", style = MaterialTheme.typography.titleMedium)
+                Spacer(Modifier.height(10.dp))
+                Text("DNS-over-HTTPS (DoH) Resolver", style = MaterialTheme.typography.bodyMedium)
+                Spacer(Modifier.height(6.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    DohProvider.entries.forEach { provider ->
+                        FilterChip(
+                            selected = preferences.dohProvider == provider,
+                            onClick = { onDohProviderChange(provider) },
+                            label = {
+                                Text(
+                                    text = provider.label.substringBefore(' '),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    maxLines = 1
+                                )
+                            },
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("doh_provider_${provider.key}")
+                        )
+                    }
+                }
+                Spacer(Modifier.height(6.dp))
+                MinimalHairlineDivider()
+                MinimalSettingToggle(
+                    title = "Multi-IP CDN Edge Racing",
+                    subtitle = "Rotate healthy CDN edge IPs across parallel lanes & demote failing nodes",
+                    checked = preferences.edgeRacingEnabled,
+                    onCheckedChange = onEdgeRacingChange,
+                    testTag = "toggle_edge_racing"
+                )
+                MinimalHairlineDivider()
+                MinimalSettingToggle(
+                    title = "BDP TCP Socket Auto-Tuning",
+                    subtitle = "Scale socket receive buffers (256 KB–4 MB) dynamically for fast 5G+/Wi-Fi 6",
+                    checked = preferences.bdpSocketTuningEnabled,
+                    onCheckedChange = onBdpSocketTuningChange,
+                    testTag = "toggle_bdp_tuning"
+                )
+                MinimalHairlineDivider()
+                MinimalSettingToggle(
+                    title = "Simultaneous Multi-Mirror Swarming",
+                    subtitle = "Stripe parallel lanes across all verified backup mirrors simultaneously",
+                    checked = preferences.mirrorSwarmingEnabled,
+                    onCheckedChange = onMirrorSwarmingChange,
+                    testTag = "toggle_mirror_swarming"
+                )
+                MinimalHairlineDivider()
+                MinimalSettingToggle(
+                    title = "Shared WebView Cookie Bridge",
+                    subtitle = "Live-sync Grabber login & verification cookies into download engine",
+                    checked = preferences.cookieSyncEnabled,
+                    onCheckedChange = onCookieSyncChange,
+                    testTag = "toggle_cookie_sync"
+                )
+                MinimalHairlineDivider()
+                MinimalSettingToggle(
+                    title = "Grabber Ad & Popup Blocker",
+                    subtitle = "Block ad networks & redirect popups while hunting download links",
+                    checked = preferences.grabberAdBlockEnabled,
+                    onCheckedChange = onGrabberAdBlockChange,
+                    testTag = "toggle_grabber_adblock"
+                )
+            }
+        }
+
+        // 3c. HTTP / SOCKS5 Proxy Routing
+        item(key = "proxy_routing_card") {
+            GlassCard(cornerRadius = 16.dp, contentPadding = PaddingValues(16.dp)) {
+                Text(text = "Proxy Routing (HTTP / SOCKS5)", style = MaterialTheme.typography.titleMedium)
+                Spacer(Modifier.height(8.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    ProxyType.entries.forEach { pType ->
+                        FilterChip(
+                            selected = proxyTypeDraft == pType,
+                            onClick = {
+                                proxyTypeDraft = pType
+                                if (pType == ProxyType.DIRECT) {
+                                    onProxyConfigChange(
+                                        ProxyType.DIRECT,
+                                        proxyHostDraft,
+                                        proxyPortDraft.toIntOrNull() ?: 8080,
+                                        proxyUserDraft,
+                                        proxyPassDraft,
+                                        proxyBypassDraft
+                                    )
+                                }
+                            },
+                            label = { Text(pType.label, style = MaterialTheme.typography.labelSmall) },
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("proxy_type_${pType.key}")
+                        )
+                    }
+                }
+
+                if (proxyTypeDraft != ProxyType.DIRECT) {
+                    Spacer(Modifier.height(10.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        OutlinedTextField(
+                            value = proxyHostDraft,
+                            onValueChange = { proxyHostDraft = it },
+                            label = { Text("Proxy Host") },
+                            placeholder = { Text("192.168.1.10") },
+                            singleLine = true,
+                            modifier = Modifier.weight(2f)
+                        )
+                        OutlinedTextField(
+                            value = proxyPortDraft,
+                            onValueChange = { proxyPortDraft = it.filter(Char::isDigit).take(5) },
+                            label = { Text("Port") },
+                            singleLine = true,
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                    Spacer(Modifier.height(8.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        OutlinedTextField(
+                            value = proxyUserDraft,
+                            onValueChange = { proxyUserDraft = it },
+                            label = { Text("Username (opt)") },
+                            singleLine = true,
+                            modifier = Modifier.weight(1f)
+                        )
+                        OutlinedTextField(
+                            value = proxyPassDraft,
+                            onValueChange = { proxyPassDraft = it },
+                            label = { Text("Password (opt)") },
+                            singleLine = true,
+                            visualTransformation = PasswordVisualTransformation(),
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                    Spacer(Modifier.height(8.dp))
+                    OutlinedTextField(
+                        value = proxyBypassDraft,
+                        onValueChange = { proxyBypassDraft = it },
+                        label = { Text("Bypass Hosts (comma-separated)") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Spacer(Modifier.height(10.dp))
+                    Button(
+                        onClick = {
+                            onProxyConfigChange(
+                                proxyTypeDraft,
+                                proxyHostDraft,
+                                (proxyPortDraft.toIntOrNull() ?: 8080).coerceIn(1, 65535),
+                                proxyUserDraft,
+                                proxyPassDraft,
+                                proxyBypassDraft
+                            )
+                        },
+                        enabled = proxyHostDraft.isNotBlank(),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(48.dp)
+                            .testTag("save_proxy_button")
+                    ) {
+                        Text("Apply ${proxyTypeDraft.label} Proxy")
+                    }
+                }
             }
         }
 

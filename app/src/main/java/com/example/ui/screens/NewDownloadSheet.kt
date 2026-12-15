@@ -76,7 +76,16 @@ import com.example.ui.viewmodel.AddDownloadUiState
 import com.example.ui.viewmodel.ProbeUiState
 import kotlin.math.roundToInt
 
-@OptIn(ExperimentalMaterial3Api::class)
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.material.icons.filled.FolderZip
+import androidx.compose.material.icons.filled.WarningAmber
+import androidx.compose.material3.TextButton
+import com.example.data.model.DownloadStatus
+
+private val SHEET_SPEED_CAP_PRESETS = listOf(0, 512, 1024, 2048, 5120, 10240)
+
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun NewDownloadSheet(
     state: AddDownloadUiState,
@@ -87,6 +96,10 @@ fun NewDownloadSheet(
     onLaneModeChange: (LaneMode) -> Unit,
     onSafeSwitchChange: (Boolean) -> Unit,
     onPriorityChange: (QueuePriority) -> Unit,
+    onSpeedLimitChange: (Int) -> Unit,
+    onAutoExtractChange: (Boolean) -> Unit,
+    onResumeDuplicate: (Long) -> Unit,
+    onDismissDuplicate: () -> Unit,
     onCustomHeadersChange: (String) -> Unit,
     onMirrorUrlsChange: (String) -> Unit,
     onExpectedChecksumChange: (String) -> Unit,
@@ -231,6 +244,59 @@ fun NewDownloadSheet(
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             modifier = Modifier.weight(1f)
                         )
+                    }
+                }
+            }
+
+            // Smart Duplicate & ETag Match Warning Banner
+            val dup = state.duplicateCandidate
+            AnimatedVisibility(visible = dup != null) {
+                if (dup != null) {
+                    GlassCard(
+                        accentBorder = true,
+                        cornerRadius = 14.dp,
+                        contentPadding = PaddingValues(12.dp)
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Icon(
+                                imageVector = Icons.Default.WarningAmber,
+                                contentDescription = null,
+                                tint = glass.warning,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(Modifier.width(8.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "Duplicate transfer detected",
+                                    style = MaterialTheme.typography.titleSmall
+                                )
+                                Text(
+                                    text = "${dup.fileName} (${dup.statusEnum.name} · ${Formatters.formatBytes(dup.downloadedBytes)})",
+                                    style = StreamMonoSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
+                        Spacer(Modifier.height(8.dp))
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            FilledTonalButton(
+                                onClick = { onResumeDuplicate(dup.id) },
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(44.dp)
+                                    .testTag("duplicate_resume_button")
+                            ) {
+                                Text(if (dup.statusEnum == DownloadStatus.COMPLETED) "Open Existing" else "Resume Existing")
+                            }
+                            TextButton(
+                                onClick = onDismissDuplicate,
+                                modifier = Modifier.height(44.dp)
+                            ) {
+                                Text("Download Copy")
+                            }
+                        }
                     }
                 }
             }
@@ -564,6 +630,51 @@ fun NewDownloadSheet(
 
             AnimatedVisibility(visible = showAdvanced) {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text(
+                            text = "Per-Task Speed Cap: ${Formatters.formatSpeedCapKBps(state.perTaskSpeedLimitKBps)}",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            SHEET_SPEED_CAP_PRESETS.forEach { preset ->
+                                FilterChip(
+                                    selected = state.perTaskSpeedLimitKBps == preset,
+                                    onClick = { onSpeedLimitChange(preset) },
+                                    label = { Text(Formatters.formatSpeedCapKBps(preset), style = MaterialTheme.typography.labelSmall) }
+                                )
+                            }
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.FolderZip,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("Auto-Extract ZIP on Finish", style = MaterialTheme.typography.bodyMedium)
+                            Text(
+                                "Safely unpack .zip archives right after completion",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Switch(
+                            checked = state.autoExtract,
+                            onCheckedChange = onAutoExtractChange
+                        )
+                    }
+
                     OutlinedTextField(
                         value = state.expectedChecksumInput,
                         onValueChange = onExpectedChecksumChange,
@@ -575,7 +686,7 @@ fun NewDownloadSheet(
                     OutlinedTextField(
                         value = state.mirrorUrlsInput,
                         onValueChange = onMirrorUrlsChange,
-                        label = { Text("Failover Mirror URLs (one per line)") },
+                        label = { Text("Failover / Swarm Mirror URLs (one per line)") },
                         placeholder = { Text("https://mirror.example.com/file.zip") },
                         minLines = 2,
                         maxLines = 3,

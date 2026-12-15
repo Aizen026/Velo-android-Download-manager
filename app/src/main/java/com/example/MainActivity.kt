@@ -217,6 +217,7 @@ private fun SlipstreamAppRoot(viewModel: SlipstreamViewModel) {
     val telemetryMap by viewModel.telemetry.collectAsStateWithLifecycle()
     val hostLimits by viewModel.hostLimits.collectAsStateWithLifecycle()
     val deviceEnv by viewModel.deviceEnvironment.collectAsStateWithLifecycle()
+    val thermalState by viewModel.thermalState.collectAsStateWithLifecycle()
     val selectedCategory by viewModel.selectedCategory.collectAsStateWithLifecycle()
     val selectedStatusFilter by viewModel.selectedStatusFilter.collectAsStateWithLifecycle()
     val searchQuery by viewModel.searchQuery.collectAsStateWithLifecycle()
@@ -395,6 +396,9 @@ private fun SlipstreamAppRoot(viewModel: SlipstreamViewModel) {
                                     onResume = { viewModel.startOrResumeTask(selectedTask.task.id) },
                                     onDelete = { requestDeleteTask(selectedTask.task.id) },
                                     onSetPriority = { viewModel.setTaskPriority(selectedTask.task.id, it) },
+                                    onUpdateLaneConfig = { mode, lanes, safe, speed ->
+                                        viewModel.updateTaskLaneConfig(selectedTask.task.id, mode, lanes, safe, speed)
+                                    },
                                     onRefreshUrl = { viewModel.refreshExpiredUrl(selectedTask.task.id, it) },
                                     onUpdateMirrors = { viewModel.updateTaskMirrors(selectedTask.task.id, it) },
                                     onVerifyChecksum = { viewModel.verifyExpectedChecksum(selectedTask.task.id, it) },
@@ -437,6 +441,7 @@ private fun SlipstreamAppRoot(viewModel: SlipstreamViewModel) {
                                     onResumeAll = viewModel::resumeAllPaused,
                                     onDeleteTask = requestDeleteTask,
                                     onSetPriority = viewModel::setTaskPriority,
+                                    onUpdateLaneConfig = viewModel::updateTaskLaneConfig,
                                     onRefreshUrl = viewModel::refreshExpiredUrl,
                                     onUpdateMirrors = viewModel::updateTaskMirrors,
                                     onVerifyChecksum = viewModel::verifyExpectedChecksum,
@@ -448,6 +453,8 @@ private fun SlipstreamAppRoot(viewModel: SlipstreamViewModel) {
                                 AppTab.GRABBER -> GrabberScreen(
                                     state = grabberState,
                                     userAgent = preferences.userAgentProfile.headerValue,
+                                    adBlockEnabled = preferences.grabberAdBlockEnabled,
+                                    onToggleAdBlock = viewModel::setGrabberAdBlockEnabled,
                                     onAddressInputChange = viewModel::updateGrabberAddressInput,
                                     onNavigateTo = viewModel::navigateGrabberTo,
                                     onPageUpdate = viewModel::onGrabberPageUpdate,
@@ -468,6 +475,7 @@ private fun SlipstreamAppRoot(viewModel: SlipstreamViewModel) {
                                     preferences = preferences,
                                     hostLimits = hostLimits,
                                     deviceEnv = deviceEnv,
+                                    thermalState = thermalState,
                                     onThemeModeChange = viewModel::setThemeMode,
                                     onAccentChange = viewModel::setAccent,
                                     onDefaultConnectionsChange = viewModel::setDefaultConnections,
@@ -489,6 +497,17 @@ private fun SlipstreamAppRoot(viewModel: SlipstreamViewModel) {
                                     onAdaptiveLaneAimdChange = viewModel::setAdaptiveLaneAimd,
                                     onDefaultLaneModeChange = viewModel::setDefaultLaneMode,
                                     onSafeSwitchChange = viewModel::setSafeSwitchEnabled,
+                                    onDohProviderChange = viewModel::setDohProvider,
+                                    onEdgeRacingChange = viewModel::setEdgeRacingEnabled,
+                                    onBdpSocketTuningChange = viewModel::setBdpSocketTuningEnabled,
+                                    onMirrorSwarmingChange = viewModel::setMirrorSwarmingEnabled,
+                                    onThermalGuardChange = viewModel::setThermalGuardEnabled,
+                                    onAutoResumeOnBootChange = viewModel::setAutoResumeOnBoot,
+                                    onAutoExtractArchivesChange = viewModel::setAutoExtractArchives,
+                                    onCategorySubfoldersChange = viewModel::setCategorySubfoldersEnabled,
+                                    onCookieSyncChange = viewModel::setCookieSyncEnabled,
+                                    onGrabberAdBlockChange = viewModel::setGrabberAdBlockEnabled,
+                                    onProxyConfigChange = viewModel::setProxyConfig,
                                     onResetHostLimit = viewModel::resetHostLimit,
                                     onClearAllHostLimits = viewModel::clearAllHostLimits
                                 )
@@ -507,11 +526,15 @@ private fun SlipstreamAppRoot(viewModel: SlipstreamViewModel) {
                     onConnectionsChange = viewModel::updateAddConnections,
                     onLaneModeChange = viewModel::updateAddLaneMode,
                     onSafeSwitchChange = viewModel::updateAddSafeSwitch,
+                    onSpeedLimitChange = viewModel::updateAddSpeedLimitKBps,
+                    onAutoExtractChange = viewModel::updateAddAutoExtract,
                     onPriorityChange = viewModel::updateAddPriority,
                     onCustomHeadersChange = viewModel::updateAddCustomHeaders,
                     onMirrorUrlsChange = viewModel::updateAddMirrorUrls,
                     onExpectedChecksumChange = viewModel::updateAddExpectedChecksum,
                     onProbeClick = viewModel::probeCurrentUrl,
+                    onResumeDuplicate = viewModel::resumeDuplicateCandidate,
+                    onDismissDuplicate = viewModel::dismissDuplicateWarning,
                     onStartDownload = viewModel::enqueueFromSheet
                 )
             }

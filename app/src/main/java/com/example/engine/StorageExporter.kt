@@ -37,32 +37,58 @@ object StorageExporter {
     }
 
     /**
-     * Publishes a completed staging file to public Downloads/Velo via MediaStore on Android 10+
-     * (zero broad storage permissions) or exposes a FileProvider content URI on Android 7–9.
+     * Publishes a completed staging file to public Downloads/Velo (or Downloads/Velo/<Category>)
+     * via MediaStore on Android 10+ (zero broad storage permissions) using a fast 1 MB streaming
+     * buffer, or exposes a FileProvider content URI on Android 7–9.
      */
     suspend fun publishCompletedFile(
         context: Context,
         stagingFile: File,
         fileName: String,
-        mimeType: String
+        mimeType: String,
+        categorySubfolder: String? = null
     ): String? = withContext(Dispatchers.IO) {
         if (!stagingFile.exists()) return@withContext null
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             runCatching {
                 val resolver = context.contentResolver
+                val cleanSubfolder = categorySubfolder
+                    ?.trim()
+                    ?.replace(Regex("[^a-zA-Z0-9 _-]"), "")
+                    ?.takeIf { it.isNotBlank() && !it.equals("All", true) }
+                val relativePath = if (cleanSubfolder != null) {
+                    "${Environment.DIRECTORY_DOWNLOADS}/Velo/$cleanSubfolder"
+                } else {
+                    "${Environment.DIRECTORY_DOWNLOADS}/Velo"
+                }
+
                 val values = ContentValues().apply {
                     put(MediaStore.Downloads.DISPLAY_NAME, fileName)
                     put(MediaStore.Downloads.MIME_TYPE, mimeType)
-                    put(MediaStore.Downloads.RELATIVE_PATH, "${Environment.DIRECTORY_DOWNLOADS}/Velo")
+                    put(MediaStore.Downloads.RELATIVE_PATH, relativePath)
                     put(MediaStore.Downloads.IS_PENDING, 1)
                 }
                 val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
                     ?: return@runCatching null
 
+                // Prefer zero-copy FileChannel.transferTo when the ContentResolver exposes a FileOutputStream
                 resolver.openOutputStream(uri)?.use { outStream ->
-                    stagingFile.inputStream().use { inStream ->
-                        inStream.copyTo(outStream, bufferSize = 64 * 1024)
+                    if (outStream is java.io.FileOutputStream) {
+                        java.io.FileInputStream(stagingFile).channel.use { src ->
+                            val dst = outStream.channel
+                            var position = 0L
+                            val size = src.size()
+                            while (position < size) {
+                                val moved = src.transferTo(position, (size - position).coerceAtMost(8L * 1024L * 1024L), dst)
+                                if (moved <= 0L) break
+                                position += moved
+                            }
+                        }
+                    } else {
+                        stagingFile.inputStream().use { inStream ->
+                            inStream.copyTo(outStream, bufferSize = 1024 * 1024)
+                        }
                     }
                 }
 

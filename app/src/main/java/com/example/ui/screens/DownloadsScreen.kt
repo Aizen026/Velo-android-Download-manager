@@ -321,9 +321,15 @@ private fun DownloadsListPane(
 ) {
     var showSearchBar by remember { mutableStateOf(false) }
 
-    val aggregateSpeed = telemetryMap.values.sumOf { it.speedBytesPerSec }
-    val activeLanes = telemetryMap.values.sumOf { it.activeWorkers }
-    val activeCount = allTasks.count { it.task.statusEnum == DownloadStatus.DOWNLOADING }
+    val activeTaskIds = allTasks
+        .asSequence()
+        .filter { it.task.statusEnum == DownloadStatus.DOWNLOADING || it.task.statusEnum == DownloadStatus.PROBING }
+        .map { it.task.id }
+        .toSet()
+    val activeTelemetry = telemetryMap.filterKeys { it in activeTaskIds }
+    val aggregateSpeed = activeTelemetry.values.sumOf { it.speedBytesPerSec }
+    val activeLanes = activeTelemetry.values.sumOf { it.activeWorkers }
+    val activeCount = activeTaskIds.size
     val queuedCount = allTasks.count { it.task.statusEnum == DownloadStatus.QUEUED }
     val doneCount = allTasks.count { it.task.statusEnum == DownloadStatus.COMPLETED }
     val pausedCount = allTasks.count { it.task.statusEnum == DownloadStatus.PAUSED }
@@ -832,7 +838,7 @@ private fun DownloadItemCard(
             Spacer(Modifier.width(4.dp))
 
             when (status) {
-                DownloadStatus.DOWNLOADING -> {
+                DownloadStatus.DOWNLOADING, DownloadStatus.PROBING -> {
                     IconButton(
                         onClick = onPause,
                         modifier = Modifier

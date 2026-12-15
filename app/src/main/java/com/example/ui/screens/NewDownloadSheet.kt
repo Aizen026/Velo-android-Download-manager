@@ -206,7 +206,7 @@ fun NewDownloadSheet(
                     }
                     else -> {
                         Text(
-                            text = "Inspects size, HTTP/2, TLS, latency & Range support",
+                            text = "Optional quick check — or tap Start right away",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             modifier = Modifier.weight(1f)

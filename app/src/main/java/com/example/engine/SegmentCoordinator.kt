@@ -67,17 +67,19 @@ internal class SegmentCoordinator(
     val workStealCounter: AtomicInteger
 ) {
     private val mutex = Mutex()
-    private val segments = initialSegments.map {
-        MutableSegmentState(
-            id = it.id,
-            segmentIndex = it.segmentIndex,
-            startByte = it.startByte,
-            endByteInitial = it.endByte,
-            currentByteInitial = it.currentByte,
-            statusInitial = it.statusEnum,
-            wasStolen = it.wasStolen
-        )
-    }.toMutableList()
+    private val segments = java.util.concurrent.CopyOnWriteArrayList<MutableSegmentState>(
+        initialSegments.map {
+            MutableSegmentState(
+                id = it.id,
+                segmentIndex = it.segmentIndex,
+                startByte = it.startByte,
+                endByteInitial = it.endByte,
+                currentByteInitial = it.currentByte,
+                statusInitial = it.statusEnum,
+                wasStolen = it.wasStolen
+            )
+        }
+    )
 
     val activeDurationMs = AtomicLong(task.activeDurationMs)
     val peakSpeedBytesPerSec = AtomicLong(task.peakSpeedBytesPerSec)
@@ -85,6 +87,16 @@ internal class SegmentCoordinator(
     val currentWriteBufferBytes = AtomicInteger(64 * 1024)
     val stallRecoveryCount = AtomicInteger(0)
     val hedgeCount = AtomicInteger(0)
+
+    /**
+     * Immediately aborts every in-flight OkHttp Call across all lanes without waiting for a mutex,
+     * so Pause / Delete unblocks blocking socket reads in milliseconds.
+     */
+    fun cancelAllActiveCalls() {
+        for (seg in segments) {
+            runCatching { seg.activeCall.getAndSet(null)?.cancel() }
+        }
+    }
 
     @Volatile
     var needsSingleStreamRestart: Boolean = false

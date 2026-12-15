@@ -14,8 +14,10 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -26,9 +28,12 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
+import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Protocol
 import okhttp3.Request
@@ -86,7 +91,9 @@ class SlipstreamEngine(
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val activeJobs = ConcurrentHashMap<Long, Job>()
+    private val activeCoordinators = ConcurrentHashMap<Long, SegmentCoordinator>()
     private val activeHostsByTask = ConcurrentHashMap<Long, String>()
+    private val pausingTasks = ConcurrentHashMap.newKeySet<Long>()
     private val schedulerMutex = Mutex()
     private val bandwidthLimiter = BandwidthLimiter()
 
@@ -133,8 +140,31 @@ class SlipstreamEngine(
 
     fun startOrResume(taskId: Long) {
         scope.launch {
+            pausingTasks.remove(taskId)
             val task = repository.getTaskById(taskId) ?: return@launch
-            if (activeJobs.containsKey(taskId)) return@launch
+            if (task.statusEnum == DownloadStatus.COMPLETED) return@launch
+
+            val existing = activeJobs[taskId]
+            if (existing != null) {
+                if (existing.isActive) {
+                    // Self-heal if DB status drifted to QUEUED/PAUSED while job is already running
+                    if (task.statusEnum != DownloadStatus.DOWNLOADING && task.statusEnum != DownloadStatus.PROBING) {
+                        repository.updateTaskStatus(
+                            taskId = taskId,
+                            status = DownloadStatus.DOWNLOADING.name,
+                            errorMessage = null,
+                            activeConnections = task.requestedConnections,
+                            autoPausedReason = null
+                        )
+                    }
+                    return@launch
+                } else {
+                    activeJobs.remove(taskId, existing)
+                    activeHostsByTask.remove(taskId)
+                    activeCoordinators.remove(taskId)
+                }
+            }
+
             val prefs = preferencesRepository.preferencesFlow.first()
             val blocked = networkPowerMonitor.evaluateBlockingReason(prefs)
             if (blocked != null) {
@@ -165,6 +195,27 @@ class SlipstreamEngine(
 
     fun enqueueAndSchedule(taskId: Long) {
         scope.launch {
+            pausingTasks.remove(taskId)
+            val existing = activeJobs[taskId]
+            if (existing != null && existing.isActive) {
+                // Never overwrite an actively running job back to QUEUED
+                val current = repository.getTaskById(taskId)
+                if (current != null && current.statusEnum == DownloadStatus.QUEUED) {
+                    repository.updateTaskStatus(
+                        taskId = taskId,
+                        status = DownloadStatus.DOWNLOADING.name,
+                        errorMessage = null,
+                        activeConnections = current.requestedConnections,
+                        autoPausedReason = null
+                    )
+                }
+                return@launch
+            } else if (existing != null) {
+                activeJobs.remove(taskId, existing)
+                activeHostsByTask.remove(taskId)
+                activeCoordinators.remove(taskId)
+            }
+
             repository.updateTaskStatus(
                 taskId = taskId,
                 status = DownloadStatus.QUEUED.name,
@@ -177,26 +228,36 @@ class SlipstreamEngine(
     }
 
     fun pause(taskId: Long, autoReason: String? = null) {
+        pausingTasks.add(taskId)
+        // Synchronously abort all active OkHttp sockets immediately so pause feels instant (<10ms)
+        activeCoordinators.remove(taskId)?.cancelAllActiveCalls()
+        val existingJob = activeJobs[taskId]
+        existingJob?.cancel()
+
         scope.launch {
-            activeJobs.remove(taskId)?.cancel()
-            activeHostsByTask.remove(taskId)
-            val task = repository.getTaskById(taskId) ?: return@launch
-            if (task.statusEnum in setOf(
-                    DownloadStatus.DOWNLOADING,
-                    DownloadStatus.QUEUED,
-                    DownloadStatus.PROBING
-                )
-            ) {
-                repository.updateTaskStatus(
-                    taskId = taskId,
-                    status = DownloadStatus.PAUSED.name,
-                    errorMessage = autoReason,
-                    activeConnections = 0,
-                    autoPausedReason = autoReason
-                )
+            try {
+                // Wait briefly for the cancelled job to flush final byte checkpoints before writing PAUSED
+                if (existingJob != null) {
+                    withTimeoutOrNull(1_500L) { existingJob.join() }
+                    activeJobs.remove(taskId, existingJob)
+                }
+                activeHostsByTask.remove(taskId)
+                _telemetry.update { it - taskId }
+
+                val task = repository.getTaskById(taskId)
+                if (task != null && task.statusEnum != DownloadStatus.COMPLETED) {
+                    repository.updateTaskStatus(
+                        taskId = taskId,
+                        status = DownloadStatus.PAUSED.name,
+                        errorMessage = autoReason,
+                        activeConnections = 0,
+                        autoPausedReason = autoReason
+                    )
+                }
+                DownloadForegroundService.syncServiceState(context, activeJobs.size)
+            } finally {
+                pausingTasks.remove(taskId)
             }
-            _telemetry.update { it - taskId }
-            DownloadForegroundService.syncServiceState(context, activeJobs.size)
             if (autoReason == null) {
                 pumpQueue()
             }
@@ -219,28 +280,39 @@ class SlipstreamEngine(
             }
             val newHost = runCatching { URI(trimmed).host.orEmpty() }.getOrDefault("unknown")
             repository.refreshTaskUrl(taskId, trimmed, newHost)
-            repository.updateTaskStatus(taskId, DownloadStatus.QUEUED.name, errorMessage = null, activeConnections = 0)
+            startOrResume(taskId)
             _events.tryEmit(EngineEvent.InfoNotice("Updated URL for task — resuming from saved checkpoints"))
-            pumpQueue()
         }
     }
 
     fun deleteTask(taskId: Long, deleteLocalFile: Boolean = false) {
+        pausingTasks.add(taskId)
+        activeCoordinators.remove(taskId)?.cancelAllActiveCalls()
+        val existingJob = activeJobs[taskId]
+        existingJob?.cancel()
+
         scope.launch {
-            activeJobs.remove(taskId)?.cancel()
-            activeHostsByTask.remove(taskId)
-            val task = repository.getTaskById(taskId)
-            if (deleteLocalFile && task != null) {
-                if (task.stagingPath.isNotBlank()) {
-                    runCatching { File(task.stagingPath).delete() }
+            try {
+                if (existingJob != null) {
+                    withTimeoutOrNull(1_500L) { existingJob.join() }
+                    activeJobs.remove(taskId, existingJob)
                 }
-                if (!task.exportedUri.isNullOrBlank()) {
-                    StorageExporter.deleteExportedFile(context, task.exportedUri)
+                activeHostsByTask.remove(taskId)
+                val task = repository.getTaskById(taskId)
+                if (deleteLocalFile && task != null) {
+                    if (task.stagingPath.isNotBlank()) {
+                        runCatching { File(task.stagingPath).delete() }
+                    }
+                    if (!task.exportedUri.isNullOrBlank()) {
+                        StorageExporter.deleteExportedFile(context, task.exportedUri)
+                    }
                 }
+                repository.deleteTaskById(taskId)
+                _telemetry.update { it - taskId }
+                DownloadForegroundService.syncServiceState(context, activeJobs.size)
+            } finally {
+                pausingTasks.remove(taskId)
             }
-            repository.deleteTaskById(taskId)
-            _telemetry.update { it - taskId }
-            DownloadForegroundService.syncServiceState(context, activeJobs.size)
             pumpQueue()
         }
     }
@@ -253,10 +325,14 @@ class SlipstreamEngine(
         val blocked = networkPowerMonitor.evaluateBlockingReason(prefs)
         if (blocked != null) return@withLock
 
+        // Clean out any completed/cancelled jobs that might still be lingering
+        activeJobs.entries.removeIf { !it.value.isActive }
+
         val availableSlots = (prefs.maxConcurrentDownloads - activeJobs.size).coerceAtLeast(0)
         if (availableSlots <= 0) return@withLock
 
-        val queued = repository.getQueuedTasksOrdered().filterNot { activeJobs.containsKey(it.id) }
+        val queued = repository.getQueuedTasksOrdered()
+            .filterNot { activeJobs.containsKey(it.id) || pausingTasks.contains(it.id) }
         if (queued.isEmpty()) return@withLock
 
         val busyHosts = activeHostsByTask.values.toMutableSet()
@@ -286,20 +362,30 @@ class SlipstreamEngine(
     }
 
     private fun launchTaskJob(taskId: Long, host: String) {
-        if (activeJobs.containsKey(taskId)) return
+        val existing = activeJobs[taskId]
+        if (existing != null && existing.isActive) return
+        pausingTasks.remove(taskId)
         activeHostsByTask[taskId] = host
-        val job = scope.launch {
+
+        lateinit var jobRef: Job
+        jobRef = scope.launch {
             try {
                 runDownloadTask(taskId)
             } finally {
-                activeJobs.remove(taskId)
-                activeHostsByTask.remove(taskId)
-                _telemetry.update { it - taskId }
-                DownloadForegroundService.syncServiceState(context, activeJobs.size)
-                pumpQueue()
+                withContext(NonCancellable) {
+                    val removedMine = activeJobs.remove(taskId, jobRef)
+                    if (removedMine) {
+                        activeHostsByTask.remove(taskId)
+                        _telemetry.update { it - taskId }
+                    }
+                    DownloadForegroundService.syncServiceState(context, activeJobs.size)
+                    if (!pausingTasks.contains(taskId)) {
+                        pumpQueue()
+                    }
+                }
             }
         }
-        activeJobs[taskId] = job
+        activeJobs[taskId] = jobRef
         DownloadForegroundService.startService(context)
     }
 
@@ -350,6 +436,53 @@ class SlipstreamEngine(
                 autoPausedReason = blocked
             )
             return
+        }
+
+        // Fast inline background probe when user tapped "Start Transfer" immediately without waiting for sheet probe
+        if (task.totalBytes <= 0L) {
+            repository.updateTaskStatus(
+                taskId = taskId,
+                status = DownloadStatus.PROBING.name,
+                errorMessage = null,
+                activeConnections = 0,
+                autoPausedReason = null
+            )
+            val probe = probeClient.probe(
+                rawUrl = task.originalUrl.ifBlank { task.url },
+                customHeaders = task.parsedHeaders(),
+                userAgent = prefs.userAgentProfile.headerValue
+            ).getOrNull()
+            if (probe != null) {
+                val resolvedName = if (task.fileName.startsWith("velo_file_") || !task.fileName.contains('.')) {
+                    probe.fileName
+                } else {
+                    task.fileName
+                }
+                task = task.copy(
+                    url = probe.finalUrl,
+                    activeSourceUrl = probe.finalUrl,
+                    host = probe.host,
+                    fileName = resolvedName,
+                    mimeType = probe.mimeType,
+                    category = probe.category.name,
+                    totalBytes = probe.contentLength,
+                    supportsRanges = probe.supportsRanges,
+                    eTag = probe.eTag,
+                    lastModified = probe.lastModified,
+                    protocol = probe.protocol,
+                    serverHeader = probe.serverHeader,
+                    tlsInfo = probe.tlsInfo,
+                    probeLatencyMs = probe.probeLatencyMs,
+                    redirectCount = probe.redirectCount,
+                    serverDigestHeader = probe.serverDigestHeader
+                )
+                repository.updateTask(task)
+                activeHostsByTask[taskId] = task.host
+            } else {
+                // If probe couldn't resolve size/ranges, proceed directly with single-stream GET
+                task = task.copy(supportsRanges = false, requestedConnections = 1)
+                repository.updateTask(task)
+            }
         }
 
         val stagingFile = if (task.stagingPath.isNotBlank()) {
@@ -422,23 +555,85 @@ class SlipstreamEngine(
             maxWorkers = AtomicInteger(effectiveConnections),
             workStealCounter = AtomicInteger(task.workStealCount)
         )
+        activeCoordinators[taskId] = coordinator
+
+        var currentCoordinator = coordinator
+        var refreshedExpiredLink = false
 
         try {
             raf.use { randomAccess ->
                 val channel = randomAccess.channel
-                runWorkersAndTelemetry(task, coordinator, channel, effectiveConnections, prefs, activeSourceRef)
+                runWorkersAndTelemetry(task, currentCoordinator, channel, effectiveConnections, prefs, activeSourceRef)
             }
 
-            if (coordinator.linkExpiredStatusCode != null) {
-                val code = coordinator.linkExpiredStatusCode ?: 403
+            // If a signed CDN URL (e.g. GitHub Releases / S3) expired, silently re-probe originalUrl once before failing
+            if (currentCoordinator.linkExpiredStatusCode != null &&
+                !refreshedExpiredLink &&
+                task.originalUrl.isNotBlank() &&
+                task.originalUrl != task.url &&
+                !pausingTasks.contains(taskId)
+            ) {
+                refreshedExpiredLink = true
+                val reprobe = probeClient.probe(
+                    rawUrl = task.originalUrl,
+                    customHeaders = task.parsedHeaders(),
+                    userAgent = prefs.userAgentProfile.headerValue
+                ).getOrNull()
+                if (reprobe != null && reprobe.finalUrl.isNotBlank() && reprobe.finalUrl != task.url) {
+                    withContext(NonCancellable) {
+                        currentCoordinator.flushCheckpointsToDb(markActiveAsPaused = true)
+                    }
+                    task = task.copy(
+                        url = reprobe.finalUrl,
+                        activeSourceUrl = reprobe.finalUrl,
+                        eTag = reprobe.eTag ?: task.eTag,
+                        lastModified = reprobe.lastModified ?: task.lastModified
+                    )
+                    repository.updateTask(task)
+                    activeSourceRef.set(reprobe.finalUrl)
+
+                    val savedSegments = repository.getSegmentsForTask(taskId).map { seg ->
+                        if (!seg.isComplete && seg.statusEnum != SegmentStatus.COMPLETED) {
+                            seg.copy(status = SegmentStatus.PENDING.name)
+                        } else seg
+                    }
+                    val refreshedCoord = SegmentCoordinator(
+                        task = task,
+                        initialSegments = savedSegments,
+                        repository = repository,
+                        workStealingEnabled = prefs.workStealingEnabled && task.supportsRanges && task.totalBytes > 0L,
+                        maxWorkers = AtomicInteger(effectiveConnections),
+                        workStealCounter = AtomicInteger(currentCoordinator.workStealCounter.get())
+                    )
+                    refreshedCoord.activeDurationMs.set(currentCoordinator.activeDurationMs.get())
+                    activeCoordinators[taskId] = refreshedCoord
+                    currentCoordinator = refreshedCoord
+
+                    RandomAccessFile(stagingFile, "rw").use { refreshedRaf ->
+                        runWorkersAndTelemetry(task, currentCoordinator, refreshedRaf.channel, effectiveConnections, prefs, activeSourceRef)
+                    }
+                }
+            }
+
+            if (pausingTasks.contains(taskId) || !currentCoroutineContext().isActive) {
+                withContext(NonCancellable) {
+                    currentCoordinator.flushCheckpointsToDb(markActiveAsPaused = true)
+                }
+                return
+            }
+
+            if (currentCoordinator.linkExpiredStatusCode != null) {
+                val code = currentCoordinator.linkExpiredStatusCode ?: 403
                 val msg = "Link expired (HTTP $code) — tap Refresh URL to resume from exact checkpoint"
-                coordinator.flushCheckpointsToDb(markActiveAsPaused = true)
+                withContext(NonCancellable) {
+                    currentCoordinator.flushCheckpointsToDb(markActiveAsPaused = true)
+                }
                 repository.updateTaskStatus(taskId, DownloadStatus.EXPIRED.name, errorMessage = msg, activeConnections = 0)
                 _events.tryEmit(EngineEvent.LinkExpired(taskId, task.fileName, code))
                 return
             }
 
-            if (coordinator.needsSingleStreamRestart) {
+            if (currentCoordinator.needsSingleStreamRestart) {
                 _events.tryEmit(EngineEvent.ResumeInvalidated(task.fileName))
                 repository.deleteSegmentsForTask(taskId)
                 val singleSeg = DownloadSegmentEntity(
@@ -462,17 +657,24 @@ class SlipstreamEngine(
                         maxWorkers = AtomicInteger(1),
                         workStealCounter = AtomicInteger(0)
                     )
+                    activeCoordinators[taskId] = fallbackCoord
+                    currentCoordinator = fallbackCoord
                     runWorkersAndTelemetry(updatedTask, fallbackCoord, freshRaf.channel, 1, prefs, activeSourceRef)
+                    if (pausingTasks.contains(taskId) || !currentCoroutineContext().isActive) {
+                        withContext(NonCancellable) {
+                            fallbackCoord.flushCheckpointsToDb(markActiveAsPaused = true)
+                        }
+                        return
+                    }
                     if (!fallbackCoord.isAllComplete()) {
                         throw IOException(fallbackCoord.lastError ?: "Restarted transfer failed")
                     }
-                    coordinator.activeDurationMs.set(fallbackCoord.activeDurationMs.get())
                 }
             }
 
-            if (coordinator.isAllComplete() || coordinator.needsSingleStreamRestart) {
+            if (currentCoordinator.isAllComplete()) {
                 repository.updateTaskStatus(taskId, DownloadStatus.FINALIZING.name, activeConnections = 0)
-                val finalSize = stagingFile.length().coerceAtLeast(coordinator.totalDownloadedBytes())
+                val finalSize = stagingFile.length().coerceAtLeast(currentCoordinator.totalDownloadedBytes())
 
                 // End-to-end SHA-256 & MD5 checksum verification before publishing
                 val shouldComputeChecksum = prefs.autoChecksumEnabled ||
@@ -500,7 +702,7 @@ class SlipstreamEngine(
                 repository.markTaskCompleted(
                     taskId = taskId,
                     finalSize = finalSize,
-                    activeDurationMs = coordinator.activeDurationMs.get(),
+                    activeDurationMs = currentCoordinator.activeDurationMs.get(),
                     exportedUri = exportedUri,
                     sha256 = checksumReport?.sha256,
                     md5 = checksumReport?.md5,
@@ -519,18 +721,30 @@ class SlipstreamEngine(
                 networkPowerMonitor.refresh()
                 _events.tryEmit(EngineEvent.DownloadCompleted(taskId, task.fileName, finalStatus))
             } else {
-                val errMsg = coordinator.lastError ?: "Transfer interrupted before completion"
+                val errMsg = currentCoordinator.lastError ?: "Transfer interrupted before completion"
                 repository.updateTaskStatus(taskId, DownloadStatus.FAILED.name, errorMessage = errMsg, activeConnections = 0)
                 _events.tryEmit(EngineEvent.DownloadFailed(taskId, task.fileName, errMsg))
             }
         } catch (ce: CancellationException) {
-            coordinator.flushCheckpointsToDb(markActiveAsPaused = true)
+            withContext(NonCancellable) {
+                currentCoordinator.flushCheckpointsToDb(markActiveAsPaused = true)
+            }
             throw ce
         } catch (e: Exception) {
-            coordinator.flushCheckpointsToDb(markActiveAsPaused = false)
+            if (pausingTasks.contains(taskId) || !currentCoroutineContext().isActive) {
+                withContext(NonCancellable) {
+                    currentCoordinator.flushCheckpointsToDb(markActiveAsPaused = true)
+                }
+                return
+            }
+            withContext(NonCancellable) {
+                currentCoordinator.flushCheckpointsToDb(markActiveAsPaused = false)
+            }
             val msg = e.message ?: "Network error"
             repository.updateTaskStatus(taskId, DownloadStatus.FAILED.name, errorMessage = msg, activeConnections = 0)
             _events.tryEmit(EngineEvent.DownloadFailed(taskId, task.fileName, msg))
+        } finally {
+            activeCoordinators.remove(taskId, currentCoordinator)
         }
     }
 
@@ -588,10 +802,11 @@ class SlipstreamEngine(
                 if (history.size >= 48) history.removeFirst()
                 history.addLast(speed)
 
+                if (!isActive || pausingTasks.contains(task.id)) break
                 val snapshots = coordinator.snapshotSegments(elapsedMs, now)
                 val currentSourceHost = runCatching { URI(resolvedCdnUrlRef.get() ?: activeSourceRef.get()).host }.getOrNull() ?: task.host
                 _telemetry.update { map ->
-                    map + (task.id to TaskTelemetry(
+                    if (pausingTasks.contains(task.id)) map else map + (task.id to TaskTelemetry(
                         taskId = task.id,
                         downloadedBytes = currentBytes,
                         totalBytes = task.totalBytes,
@@ -698,7 +913,10 @@ class SlipstreamEngine(
             coordinator.activeDurationMs.set(
                 baseActiveMs + (System.currentTimeMillis() - sessionStartMs).coerceAtLeast(0L)
             )
-            coordinator.flushCheckpointsToDb(markActiveAsPaused = false)
+            val isPausing = pausingTasks.contains(task.id) || !currentCoroutineContext().isActive
+            withContext(NonCancellable) {
+                coordinator.flushCheckpointsToDb(markActiveAsPaused = isPausing)
+            }
         }
     }
 
@@ -792,6 +1010,11 @@ class SlipstreamEngine(
                 val jitteredWait = (baseWait * (0.85 + kotlin.random.Random.nextDouble() * 0.35)).toLong()
                 delay(jitteredWait)
             } catch (e: IOException) {
+                if (!currentCoroutineContext().isActive || pausingTasks.contains(task.id)) {
+                    runCatching { channel.force(false) }
+                    coordinator.releaseSegment(segment, SegmentStatus.PAUSED)
+                    throw CancellationException("Download paused")
+                }
                 // Separate clean watchdog socket recycles from real failure retries
                 val wasWatchdogRecycle = segment.watchdogCancelled.compareAndSet(true, false)
                 if (wasWatchdogRecycle) {
@@ -907,19 +1130,25 @@ class SlipstreamEngine(
             }
         }
 
-        // Use dedicated HTTP/1.1 multi-socket client for parallel ranged lanes to eliminate H2 single-TCP HoL stalls
-        val transferClient = if (prefs.multiSocketMode && isRangedRequest && coordinator.maxWorkers.get() > 1) {
-            multiSocketClient
-        } else {
-            okHttpClient
-        }
+        // Use dedicated HTTP/1.1 multi-socket client for parallel ranged lanes on fresh attempts;
+        // automatically fall back to HTTP/2-capable okHttpClient if a lane stalled or retried.
+        val useMultiSocket = prefs.multiSocketMode &&
+            isRangedRequest &&
+            coordinator.maxWorkers.get() > 1 &&
+            segment.retryCount.get() == 0 &&
+            segment.consecutiveStalls.get() == 0
+        val transferClient = if (useMultiSocket) multiSocketClient else okHttpClient
 
         val call = transferClient.newCall(reqBuilder.build())
         segment.watchdogCancelled.set(false)
         segment.activeCall.set(call)
         segment.lastProgressAtMs.set(System.currentTimeMillis())
 
-        call.execute().use { response ->
+        val cancelHandle = currentCoroutineContext().job.invokeOnCompletion {
+            call.cancel()
+        }
+        try {
+            call.execute().use { response ->
             val code = response.code
             if (code == 429 || code == 503) {
                 throw ThrottleException(code, response.header("Retry-After"))
@@ -1047,7 +1276,13 @@ class SlipstreamEngine(
                             System.arraycopy(readBuffer, copied, writeBatch, batchLen, toCopy)
                             batchLen += toCopy
                             copied += toCopy
-                            if (batchLen >= writeBatch.size) {
+                            val bytesInLane = (batchStartPos + batchLen) - segment.startByte
+                            val flushThreshold = if (bytesInLane < FAST_INITIAL_FLUSH_LIMIT_BYTES) {
+                                minOf(writeBatch.size, FAST_INITIAL_FLUSH_CHUNK_BYTES)
+                            } else {
+                                writeBatch.size
+                            }
+                            if (batchLen >= flushThreshold) {
                                 flushWriteBatch()
                             }
                         }
@@ -1069,6 +1304,10 @@ class SlipstreamEngine(
             } else {
                 throw IOException("Stream closed early at byte ${segment.currentByte.get()} / $finalEnd")
             }
+            }
+        } finally {
+            cancelHandle.dispose()
+            segment.activeCall.set(null)
         }
     }
 
@@ -1111,24 +1350,30 @@ class SlipstreamEngine(
             )
 
             val client = if (prefs.multiSocketMode) multiSocketClient else okHttpClient
-            client.newCall(reqBuilder.build()).execute().use { response ->
-                if (response.code != 206) return
-                if (!ContentRangeValidator.isStartOffsetValid(response.header("Content-Range"), startOffset)) return
-                val bytes = response.body?.bytes() ?: return
-                val expectedLen = (endOffset - startOffset + 1L).toInt()
-                if (bytes.size < expectedLen || segment.status == SegmentStatus.COMPLETED) return
+            val call = client.newCall(reqBuilder.build())
+            val cancelHandle = currentCoroutineContext().job.invokeOnCompletion { call.cancel() }
+            try {
+                call.execute().use { response ->
+                    if (response.code != 206) return
+                    if (!ContentRangeValidator.isStartOffsetValid(response.header("Content-Range"), startOffset)) return
+                    val bytes = response.body?.bytes() ?: return
+                    val expectedLen = (endOffset - startOffset + 1L).toInt()
+                    if (bytes.size < expectedLen || segment.status == SegmentStatus.COMPLETED) return
 
-                val bb = ByteBuffer.wrap(bytes, 0, expectedLen)
-                var writeOffset = startOffset
-                while (bb.hasRemaining()) {
-                    writeOffset += channel.write(bb, writeOffset)
+                    val bb = ByteBuffer.wrap(bytes, 0, expectedLen)
+                    var writeOffset = startOffset
+                    while (bb.hasRemaining()) {
+                        writeOffset += channel.write(bb, writeOffset)
+                    }
+                    val prev = segment.currentByte.getAndSet(endOffset + 1L)
+                    val added = ((endOffset + 1L) - prev).coerceAtLeast(0L)
+                    segment.bytesSinceLastSample.addAndGet(added)
+                    coordinator.hedgeCount.incrementAndGet()
+                    coordinator.markSegmentCompleted(segment)
+                    segment.activeCall.getAndSet(null)?.cancel()
                 }
-                val prev = segment.currentByte.getAndSet(endOffset + 1L)
-                val added = ((endOffset + 1L) - prev).coerceAtLeast(0L)
-                segment.bytesSinceLastSample.addAndGet(added)
-                coordinator.hedgeCount.incrementAndGet()
-                coordinator.markSegmentCompleted(segment)
-                segment.activeCall.getAndSet(null)?.cancel()
+            } finally {
+                cancelHandle.dispose()
             }
         }
     }
@@ -1171,6 +1416,8 @@ class SlipstreamEngine(
 
     companion object {
         private const val IO_READ_CHUNK_SIZE = 32 * 1024
+        private const val FAST_INITIAL_FLUSH_CHUNK_BYTES = 16 * 1024
+        private const val FAST_INITIAL_FLUSH_LIMIT_BYTES = 256L * 1024L
         private const val MAX_SEGMENT_RETRIES = 6
         private const val MAX_CONSECUTIVE_STALLS = 8
         private const val RETRY_RESET_PROGRESS_BYTES = 1024L * 1024L // Reset retries after 1 MB progress

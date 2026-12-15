@@ -293,16 +293,12 @@ object ChecksumVerifier {
 }
 
 /**
- * IPv4-preferred resilient DNS resolver to avoid 15-20s stalls on broken mobile IPv6 routes
- * while preserving full IPv6 fallback when no IPv4 A records exist.
+ * Respects Android's native RFC 6724 / Happy Eyeballs DNS ordering so 5G+ IPv6-native
+ * cellular networks and dual-stack Wi-Fi both connect over the fastest healthy route.
  */
 object ResilientDns : okhttp3.Dns {
     override fun lookup(hostname: String): List<java.net.InetAddress> {
-        val addresses = okhttp3.Dns.SYSTEM.lookup(hostname)
-        if (addresses.size <= 1) return addresses
-        val ipv4 = addresses.filterIsInstance<java.net.Inet4Address>()
-        val ipv6 = addresses.filterIsInstance<java.net.Inet6Address>()
-        return if (ipv4.isNotEmpty()) ipv4 + ipv6 else addresses
+        return okhttp3.Dns.SYSTEM.lookup(hostname)
     }
 }
 

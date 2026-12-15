@@ -4,6 +4,8 @@ import com.example.data.model.DownloadCategory
 import com.example.data.model.ProbeResult
 import com.example.data.model.UserAgentProfile
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.job
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Protocol
@@ -11,8 +13,20 @@ import okhttp3.Request
 import okhttp3.Response
 import java.net.URLDecoder
 import java.util.Locale
+import java.util.concurrent.TimeUnit
 
-class HttpProbeClient(private val okHttpClient: OkHttpClient) {
+class HttpProbeClient(okHttpClient: OkHttpClient) {
+
+    /**
+     * Dedicated fast-timeout probe client so probing completes in ~0.3–1.5s
+     * and never hangs for 20–40 seconds on slow or non-responsive endpoints.
+     */
+    private val probeHttpClient: OkHttpClient = okHttpClient.newBuilder()
+        .connectTimeout(5, TimeUnit.SECONDS)
+        .readTimeout(6, TimeUnit.SECONDS)
+        .writeTimeout(6, TimeUnit.SECONDS)
+        .callTimeout(8, TimeUnit.SECONDS)
+        .build()
 
     suspend fun probe(
         rawUrl: String,
@@ -26,16 +40,19 @@ class HttpProbeClient(private val okHttpClient: OkHttpClient) {
                     normalizedUrl.startsWith("https://", ignoreCase = true)
             ) { "URL must start with http:// or https://" }
 
-            val headResult = runCatching { executeHead(normalizedUrl, customHeaders, userAgent) }.getOrNull()
-            if (headResult != null && headResult.contentLength > 0L && headResult.supportsRanges) {
-                return@runCatching headResult
-            }
-
-            val rangeResult = runCatching { executeRangeZeroProbe(normalizedUrl, customHeaders, userAgent) }.getOrNull()
+            // Single-shot GET Range: bytes=0-0 works in 1 round-trip on S3, GitHub Releases, Azure,
+            // and CDNs that reject HEAD requests (403/405), while giving exact Range + total size.
+            val rangeResult = runCatching {
+                executeRangeZeroProbe(normalizedUrl, customHeaders, userAgent)
+            }.getOrNull()
             if (rangeResult != null) {
                 return@runCatching rangeResult
             }
 
+            // Fallback to HEAD only when Range: bytes=0-0 fails or returns 416 (e.g. empty file)
+            val headResult = runCatching {
+                executeHead(normalizedUrl, customHeaders, userAgent)
+            }.getOrNull()
             if (headResult != null) {
                 return@runCatching headResult
             }
@@ -60,7 +77,7 @@ class HttpProbeClient(private val okHttpClient: OkHttpClient) {
         return true
     }
 
-    private fun executeHead(
+    private suspend fun executeHead(
         url: String,
         customHeaders: Map<String, String>,
         userAgent: String
@@ -70,28 +87,34 @@ class HttpProbeClient(private val okHttpClient: OkHttpClient) {
             .head()
         applyStandardBrowserHeaders(reqBuilder, userAgent, customHeaders)
 
+        val call = probeHttpClient.newCall(reqBuilder.build())
+        val cancelHandle = currentCoroutineContext().job.invokeOnCompletion { call.cancel() }
         val startedAt = System.currentTimeMillis()
-        okHttpClient.newCall(reqBuilder.build()).execute().use { response ->
-            val latencyMs = (System.currentTimeMillis() - startedAt).coerceAtLeast(1L)
-            if (!response.isSuccessful) return null
-            val finalUrl = response.request.url.toString()
-            val host = response.request.url.host
-            val contentLength = response.header("Content-Length")?.toLongOrNull() ?: -1L
-            val acceptRanges = response.header("Accept-Ranges")?.lowercase(Locale.US).orEmpty()
-            val supportsRanges = acceptRanges.contains("bytes") && contentLength > 0L
-            return buildProbeResult(
-                url = url,
-                finalUrl = finalUrl,
-                host = host,
-                contentLength = contentLength,
-                supportsRanges = supportsRanges,
-                response = response,
-                latencyMs = latencyMs
-            )
+        try {
+            call.execute().use { response ->
+                val latencyMs = (System.currentTimeMillis() - startedAt).coerceAtLeast(1L)
+                if (!response.isSuccessful) return null
+                val finalUrl = response.request.url.toString()
+                val host = response.request.url.host
+                val contentLength = response.header("Content-Length")?.toLongOrNull() ?: -1L
+                val acceptRanges = response.header("Accept-Ranges")?.lowercase(Locale.US).orEmpty()
+                val supportsRanges = acceptRanges.contains("bytes") && contentLength > 0L
+                return buildProbeResult(
+                    url = url,
+                    finalUrl = finalUrl,
+                    host = host,
+                    contentLength = contentLength,
+                    supportsRanges = supportsRanges,
+                    response = response,
+                    latencyMs = latencyMs
+                )
+            }
+        } finally {
+            cancelHandle.dispose()
         }
     }
 
-    private fun executeRangeZeroProbe(
+    private suspend fun executeRangeZeroProbe(
         url: String,
         customHeaders: Map<String, String>,
         userAgent: String
@@ -102,32 +125,45 @@ class HttpProbeClient(private val okHttpClient: OkHttpClient) {
             .header("Range", "bytes=0-0")
         applyStandardBrowserHeaders(reqBuilder, userAgent, customHeaders)
 
+        val call = probeHttpClient.newCall(reqBuilder.build())
+        val cancelHandle = currentCoroutineContext().job.invokeOnCompletion { call.cancel() }
         val startedAt = System.currentTimeMillis()
-        okHttpClient.newCall(reqBuilder.build()).execute().use { response ->
-            val latencyMs = (System.currentTimeMillis() - startedAt).coerceAtLeast(1L)
-            if (!response.isSuccessful && response.code != 206) return null
-            val finalUrl = response.request.url.toString()
-            val host = response.request.url.host
-            val isPartial = response.code == 206
-            val contentRange = response.header("Content-Range")
-            val totalFromRange = contentRange
-                ?.substringAfter('/', "")
-                ?.trim()
-                ?.takeIf { it != "*" }
-                ?.toLongOrNull()
-            val contentLength = totalFromRange
-                ?: response.header("Content-Length")?.toLongOrNull()
-                ?: -1L
-            val supportsRanges = isPartial && contentLength > 0L
-            return buildProbeResult(
-                url = url,
-                finalUrl = finalUrl,
-                host = host,
-                contentLength = contentLength,
-                supportsRanges = supportsRanges,
-                response = response,
-                latencyMs = latencyMs
-            )
+        try {
+            call.execute().use { response ->
+                val latencyMs = (System.currentTimeMillis() - startedAt).coerceAtLeast(1L)
+                if (!response.isSuccessful && response.code != 206) return null
+                val finalUrl = response.request.url.toString()
+                val host = response.request.url.host
+                val isPartial = response.code == 206
+                val contentRange = response.header("Content-Range")
+                val totalFromRange = contentRange
+                    ?.substringAfter('/', "")
+                    ?.trim()
+                    ?.takeIf { it != "*" }
+                    ?.toLongOrNull()
+                val contentLength = totalFromRange
+                    ?: response.header("Content-Length")?.toLongOrNull()
+                    ?: -1L
+                val acceptRanges = response.header("Accept-Ranges")?.lowercase(Locale.US).orEmpty()
+                val supportsRanges = (isPartial || acceptRanges.contains("bytes")) && contentLength > 0L
+                val result = buildProbeResult(
+                    url = url,
+                    finalUrl = finalUrl,
+                    host = host,
+                    contentLength = contentLength,
+                    supportsRanges = supportsRanges,
+                    response = response,
+                    latencyMs = latencyMs
+                )
+                // If server ignored Range: bytes=0-0 and returned full 200 OK stream, abort immediately
+                // so OkHttp doesn't waste time draining a large response body on close().
+                if (!isPartial) {
+                    call.cancel()
+                }
+                return result
+            }
+        } finally {
+            cancelHandle.dispose()
         }
     }
 

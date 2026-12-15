@@ -251,7 +251,20 @@ class SlipstreamViewModel(application: Application) : AndroidViewModel(applicati
     }
 
     fun updateAddUrl(url: String) {
-        _addSheetState.update { it.copy(urlInput = url, probeState = ProbeUiState.Idle) }
+        val trimmed = url.trim()
+        val inferredName = if (trimmed.startsWith("http://", ignoreCase = true) ||
+            trimmed.startsWith("https://", ignoreCase = true)
+        ) {
+            val candidate = HttpProbeClient.resolveFileName(null, trimmed, null)
+            if (candidate.startsWith("velo_file_")) "" else candidate
+        } else ""
+        _addSheetState.update { state ->
+            state.copy(
+                urlInput = url,
+                fileNameInput = if (state.fileNameInput.isBlank()) inferredName else state.fileNameInput,
+                probeState = ProbeUiState.Idle
+            )
+        }
     }
 
     fun updateAddFileName(name: String) {
@@ -328,11 +341,12 @@ class SlipstreamViewModel(application: Application) : AndroidViewModel(applicati
             return
         }
 
-        viewModelScope.launch {
-            val userAgent = preferences.value.userAgentProfile.headerValue
-            val probe = (state.probeState as? ProbeUiState.Ready)?.result
-                ?: probeClient.probe(rawUrl, parseRawHeaders(state.customHeadersInput), userAgent).getOrNull()
+        // Never block the modal sheet waiting for a slow probe — dismiss immediately!
+        activeProbeJob?.cancel()
+        _addSheetState.update { it.copy(isVisible = false) }
 
+        viewModelScope.launch {
+            val probe = (state.probeState as? ProbeUiState.Ready)?.result
             val finalUrl = probe?.finalUrl ?: rawUrl
             val host = probe?.host ?: runCatching { URI(finalUrl).host.orEmpty() }.getOrDefault("unknown")
             val resolvedFileName = HttpProbeClient.sanitizeFileName(
@@ -342,12 +356,16 @@ class SlipstreamViewModel(application: Application) : AndroidViewModel(applicati
             ).ifBlank { "velo_file_${System.currentTimeMillis() % 10000}.bin" }
             val mimeType = probe?.mimeType ?: "application/octet-stream"
             val category = probe?.category ?: DownloadCategory.classify(resolvedFileName, mimeType)
-            val supportsRanges = probe?.supportsRanges ?: false
-            val requestedLanes = SegmentPlanner.computeOptimalLanes(
-                totalBytes = probe?.contentLength ?: -1L,
-                requestedConnections = state.connections,
-                supportsRanges = supportsRanges
-            )
+            val supportsRanges = probe?.supportsRanges ?: true
+            val requestedLanes = if (probe != null) {
+                SegmentPlanner.computeOptimalLanes(
+                    totalBytes = probe.contentLength,
+                    requestedConnections = state.connections,
+                    supportsRanges = probe.supportsRanges
+                )
+            } else {
+                state.connections.coerceIn(1, 16)
+            }
 
             val entity = DownloadTaskEntity(
                 url = finalUrl,
@@ -376,10 +394,9 @@ class SlipstreamViewModel(application: Application) : AndroidViewModel(applicati
                 expectedChecksum = state.expectedChecksumInput.trim().ifBlank { null }
             )
             val newId = repository.insertTask(entity)
-            _addSheetState.update { it.copy(isVisible = false) }
             if (startImmediately) {
                 engine.enqueueAndSchedule(newId)
-                _snackbarMessages.tryEmit("Queued $resolvedFileName ($requestedLanes lanes)")
+                _snackbarMessages.tryEmit("Started $resolvedFileName ($requestedLanes lanes)")
             } else {
                 _snackbarMessages.tryEmit("Added $resolvedFileName (paused)")
             }
@@ -397,11 +414,13 @@ class SlipstreamViewModel(application: Application) : AndroidViewModel(applicati
 
     fun resumeAllPaused() {
         val paused = allTasks.value.filter {
-            it.task.statusEnum == DownloadStatus.PAUSED || it.task.statusEnum == DownloadStatus.QUEUED
+            it.task.statusEnum == DownloadStatus.PAUSED ||
+                it.task.statusEnum == DownloadStatus.QUEUED ||
+                it.task.statusEnum == DownloadStatus.FAILED
         }
         if (paused.isEmpty()) return
         paused.forEach { engine.enqueueAndSchedule(it.task.id) }
-        _snackbarMessages.tryEmit("Scheduled ${paused.size} transfer(s)")
+        _snackbarMessages.tryEmit("Resumed ${paused.size} transfer(s)")
     }
 
     fun setTaskPriority(taskId: Long, priority: QueuePriority) {

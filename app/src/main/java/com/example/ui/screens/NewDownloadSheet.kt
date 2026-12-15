@@ -1,6 +1,7 @@
 package com.example.ui.screens
 
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -14,20 +15,25 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Bolt
 import androidx.compose.material.icons.filled.ContentPaste
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.PauseCircleOutline
+import androidx.compose.material.icons.filled.Remove
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.FilledTonalIconButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -36,6 +42,8 @@ import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Slider
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
@@ -45,14 +53,19 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.R
 import com.example.data.model.Formatters
+import com.example.data.model.LaneMode
 import com.example.data.model.QueuePriority
+import com.example.engine.SegmentPlanner
 import com.example.ui.components.GlassCard
 import com.example.ui.components.MinimalHairlineDivider
 import com.example.ui.components.StreamPillBadge
@@ -71,6 +84,8 @@ fun NewDownloadSheet(
     onUrlChange: (String) -> Unit,
     onFileNameChange: (String) -> Unit,
     onConnectionsChange: (Int) -> Unit,
+    onLaneModeChange: (LaneMode) -> Unit,
+    onSafeSwitchChange: (Boolean) -> Unit,
     onPriorityChange: (QueuePriority) -> Unit,
     onCustomHeadersChange: (String) -> Unit,
     onMirrorUrlsChange: (String) -> Unit,
@@ -123,8 +138,13 @@ fun NewDownloadSheet(
                         )
                     }
                 }
+                val headerBadgeText = when (state.laneMode) {
+                    LaneMode.SINGLE_FIXED -> "1 FIXED"
+                    LaneMode.FIXED_CUSTOM -> "${state.connections} FIXED"
+                    LaneMode.GRADUAL_STEP -> "1→${state.connections} STEP"
+                }
                 StreamPillBadge(
-                    text = "${state.connections} LANES",
+                    text = headerBadgeText,
                     color = MaterialTheme.colorScheme.primary,
                     showDot = true
                 )
@@ -319,41 +339,211 @@ fun NewDownloadSheet(
             }
 
             val supportsRange = (state.probeState as? ProbeUiState.Ready)?.result?.supportsRanges ?: true
-            Column(modifier = Modifier.fillMaxWidth()) {
-                Row(
+            GlassCard(
+                cornerRadius = 14.dp,
+                contentPadding = PaddingValues(14.dp)
+            ) {
+                Column(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Icon(
-                            imageVector = Icons.Default.Bolt,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.primary,
-                            modifier = Modifier.size(16.dp)
-                        )
-                        Spacer(Modifier.width(6.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Icon(
+                                imageVector = Icons.Default.Bolt,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(Modifier.width(6.dp))
+                            Text(
+                                text = "Lane Strategy",
+                                style = MaterialTheme.typography.titleSmall
+                            )
+                        }
+                        val statusLabel = when {
+                            !supportsRange -> "1 lane (no Range)"
+                            state.laneMode == LaneMode.SINGLE_FIXED -> "1 fixed lane"
+                            state.laneMode == LaneMode.FIXED_CUSTOM -> "${state.connections} fixed lanes"
+                            else -> "1 → 2 → 3 → … → ${state.connections}"
+                        }
                         Text(
-                            text = stringResource(R.string.label_connections),
-                            style = MaterialTheme.typography.titleSmall
+                            text = statusLabel,
+                            style = StreamMonoSmall,
+                            color = MaterialTheme.colorScheme.primary
                         )
                     }
+
+                    // 3-way Lane Mode selector: 1 Fixed | Fixed Custom | Gradual 1→2→3
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        LaneMode.entries.forEach { mode ->
+                            val selected = (if (!supportsRange) LaneMode.SINGLE_FIXED else state.laneMode) == mode
+                            Surface(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(48.dp)
+                                    .testTag("sheet_lane_mode_${mode.key}"),
+                                shape = RoundedCornerShape(10.dp),
+                                color = if (selected) MaterialTheme.colorScheme.primaryContainer else Color.Transparent,
+                                border = BorderStroke(
+                                    1.dp,
+                                    if (selected) MaterialTheme.colorScheme.primary else glass.glassBorder
+                                ),
+                                onClick = {
+                                    if (supportsRange || mode == LaneMode.SINGLE_FIXED) {
+                                        onLaneModeChange(mode)
+                                    }
+                                }
+                            ) {
+                                Column(
+                                    modifier = Modifier.padding(horizontal = 4.dp),
+                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                    verticalArrangement = Arrangement.Center
+                                ) {
+                                    Text(
+                                        text = mode.label,
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        textAlign = TextAlign.Center
+                                    )
+                                }
+                            }
+                        }
+                    }
+
                     Text(
-                        text = if (supportsRange) "${state.connections} lanes (size-optimized)" else "1 (no Range)",
-                        style = StreamMonoSmall,
-                        color = MaterialTheme.colorScheme.primary
+                        text = if (!supportsRange) {
+                            "Server does not support byte ranges — locked to 1 lane"
+                        } else {
+                            state.laneMode.description
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
+
+                    // Lane count slider + exact custom stepper/input for Fixed Custom & Gradual 1→2→3
+                    AnimatedVisibility(visible = supportsRange && state.laneMode != LaneMode.SINGLE_FIXED) {
+                        Column(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = if (state.laneMode == LaneMode.FIXED_CUSTOM) "Fixed lane count" else "Max gradual cap",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                                Row(
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    FilledTonalIconButton(
+                                        onClick = { onConnectionsChange((state.connections - 1).coerceAtLeast(1)) },
+                                        enabled = state.connections > 1,
+                                        modifier = Modifier
+                                            .size(48.dp)
+                                            .testTag("lanes_decrement_button")
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.Remove,
+                                            contentDescription = "Decrease lanes",
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                    }
+                                    OutlinedTextField(
+                                        value = state.connections.toString(),
+                                        onValueChange = { raw ->
+                                            val digits = raw.filter { it.isDigit() }.take(2)
+                                            val parsed = digits.toIntOrNull()
+                                            if (parsed != null) {
+                                                onConnectionsChange(parsed.coerceIn(1, SegmentPlanner.MAX_USER_LANES))
+                                            }
+                                        },
+                                        singleLine = true,
+                                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                                        textStyle = StreamMonoMedium.copy(textAlign = TextAlign.Center),
+                                        modifier = Modifier
+                                            .width(64.dp)
+                                            .testTag("lanes_custom_input")
+                                    )
+                                    FilledTonalIconButton(
+                                        onClick = { onConnectionsChange((state.connections + 1).coerceAtMost(SegmentPlanner.MAX_USER_LANES)) },
+                                        enabled = state.connections < SegmentPlanner.MAX_USER_LANES,
+                                        modifier = Modifier
+                                            .size(48.dp)
+                                            .testTag("lanes_increment_button")
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.Add,
+                                            contentDescription = "Increase lanes",
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                    }
+                                }
+                            }
+                            Slider(
+                                value = state.connections.coerceIn(1, 32).toFloat(),
+                                onValueChange = { onConnectionsChange(it.roundToInt()) },
+                                valueRange = 1f..32f,
+                                steps = 30,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("connections_slider")
+                            )
+                            Text(
+                                text = "Slide 1–32 or tap +/- / type up to ${SegmentPlanner.MAX_USER_LANES} lanes",
+                                style = StreamMonoSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+
+                    MinimalHairlineDivider()
+
+                    // Safe Switch (Anti-Block Guard)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Shield,
+                            contentDescription = null,
+                            tint = if (state.safeSwitchEnabled) glass.success else MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(20.dp)
+                        )
+                        Spacer(Modifier.width(10.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Safe Switch (Anti-Block)",
+                                style = MaterialTheme.typography.titleSmall
+                            )
+                            Text(
+                                text = "Auto-freezes & drops extra lanes on 429/503/403 or resets so healthy lanes stay unblocked",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Spacer(Modifier.width(8.dp))
+                        Switch(
+                            checked = state.safeSwitchEnabled,
+                            onCheckedChange = onSafeSwitchChange,
+                            modifier = Modifier.testTag("sheet_safe_switch_toggle")
+                        )
+                    }
                 }
-                Slider(
-                    value = state.connections.toFloat(),
-                    onValueChange = { onConnectionsChange(it.roundToInt()) },
-                    valueRange = 1f..16f,
-                    steps = 14,
-                    enabled = supportsRange,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .testTag("connections_slider")
-                )
             }
 
             OutlinedButton(

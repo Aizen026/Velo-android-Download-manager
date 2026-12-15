@@ -29,11 +29,11 @@ class AppContainer(application: Application) {
         .protocols(listOf(Protocol.HTTP_2, Protocol.HTTP_1_1))
         .dispatcher(
             Dispatcher().apply {
-                maxRequests = 64
-                maxRequestsPerHost = 24
+                maxRequests = 128
+                maxRequestsPerHost = 64
             }
         )
-        .connectionPool(ConnectionPool(32, 5, TimeUnit.MINUTES))
+        .connectionPool(ConnectionPool(64, 5, TimeUnit.MINUTES))
         .retryOnConnectionFailure(true)
         .pingInterval(20, TimeUnit.SECONDS)
         .connectTimeout(18, TimeUnit.SECONDS)
@@ -52,11 +52,11 @@ class AppContainer(application: Application) {
         .protocols(listOf(Protocol.HTTP_1_1))
         .dispatcher(
             Dispatcher().apply {
-                maxRequests = 96
-                maxRequestsPerHost = 32
+                maxRequests = 160
+                maxRequestsPerHost = 64
             }
         )
-        .connectionPool(ConnectionPool(48, 5, TimeUnit.MINUTES))
+        .connectionPool(ConnectionPool(64, 5, TimeUnit.MINUTES))
         .retryOnConnectionFailure(true)
         .connectTimeout(15, TimeUnit.SECONDS)
         .readTimeout(20, TimeUnit.SECONDS)

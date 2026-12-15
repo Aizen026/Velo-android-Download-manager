@@ -2,6 +2,7 @@ package com.example.engine
 
 import com.example.data.model.DownloadSegmentEntity
 import com.example.data.model.DownloadTaskEntity
+import com.example.data.model.LaneMode
 import com.example.data.model.SegmentStatus
 import com.example.data.repository.DownloadRepository
 import kotlinx.coroutines.sync.Mutex
@@ -87,6 +88,12 @@ internal class SegmentCoordinator(
     val currentWriteBufferBytes = AtomicInteger(64 * 1024)
     val stallRecoveryCount = AtomicInteger(0)
     val hedgeCount = AtomicInteger(0)
+    val hasReceivedData = AtomicBoolean(false)
+    val rampFrozen = AtomicBoolean(false)
+    val safeSwitchTripped = AtomicBoolean(false)
+    val unlockedWorkers = AtomicInteger(
+        if (task.laneModeEnum == LaneMode.GRADUAL_STEP) 1 else maxWorkers.get().coerceAtLeast(1)
+    )
 
     /**
      * Immediately aborts every in-flight OkHttp Call across all lanes without waiting for a mutex,
@@ -124,10 +131,16 @@ internal class SegmentCoordinator(
         val victimCur = victim.currentByte.get()
         val victimEnd = victim.endByte.get()
         val remaining = victimEnd - victimCur + 1L
-        val minSplitThreshold = SegmentPlanner.computeMinStealSplitBytes(
-            totalBytes = task.totalBytes,
-            currentSpeedBytesPerSec = currentSpeedBytesPerSec.get()
-        )
+        val isGradualInitialSpawn = task.laneModeEnum == LaneMode.GRADUAL_STEP &&
+            segments.size < maxWorkers.get()
+        val minSplitThreshold = if (isGradualInitialSpawn) {
+            256L * 1024L
+        } else {
+            SegmentPlanner.computeMinStealSplitBytes(
+                totalBytes = task.totalBytes,
+                currentSpeedBytesPerSec = currentSpeedBytesPerSec.get()
+            )
+        }
         if (remaining < minSplitThreshold) return@withLock null
 
         val splitPoint = victimCur + (remaining / 2L)
@@ -257,6 +270,16 @@ internal class SegmentCoordinator(
 
     suspend fun isAllComplete(): Boolean = mutex.withLock {
         segments.isNotEmpty() && segments.all { it.status == SegmentStatus.COMPLETED }
+    }
+
+    suspend fun hasSplittableWork(): Boolean = mutex.withLock {
+        if (segments.any { it.status == SegmentStatus.PENDING }) return@withLock true
+        if (!workStealingEnabled) return@withLock false
+        val largestRemaining = segments
+            .filter { it.status == SegmentStatus.ACTIVE && it.endByte.get() > 0L }
+            .maxOfOrNull { it.endByte.get() - it.currentByte.get() + 1L }
+            ?: 0L
+        largestRemaining >= 512L * 1024L
     }
 
     suspend fun segmentCount(): Int = mutex.withLock { segments.size }

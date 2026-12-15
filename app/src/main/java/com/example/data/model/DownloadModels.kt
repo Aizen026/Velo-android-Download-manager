@@ -48,6 +48,39 @@ enum class QueuePriority(val level: Int, val label: String) {
     }
 }
 
+enum class LaneMode(
+    val key: String,
+    val label: String,
+    val shortLabel: String,
+    val description: String
+) {
+    SINGLE_FIXED(
+        key = "single_fixed",
+        label = "1 Fixed",
+        shortLabel = "1 FIXED",
+        description = "Strictly 1 steady lane — zero splits, safest on strict servers"
+    ),
+    FIXED_CUSTOM(
+        key = "fixed_custom",
+        label = "Fixed Custom",
+        shortLabel = "FIXED",
+        description = "Opens your exact chosen lane count right away"
+    ),
+    GRADUAL_STEP(
+        key = "gradual_step",
+        label = "Gradual 1→2→3",
+        shortLabel = "1→2→3",
+        description = "Starts at 1 lane, proves healthy flow, then steps 1→2→3… up to your cap"
+    );
+
+    companion object {
+        fun fromKey(key: String?): LaneMode =
+            entries.firstOrNull {
+                it.key.equals(key, ignoreCase = true) || it.name.equals(key, ignoreCase = true)
+            } ?: GRADUAL_STEP
+    }
+}
+
 enum class UserAgentProfile(val key: String, val label: String, val headerValue: String) {
     CHROME_MOBILE(
         key = "chrome_mobile",
@@ -115,6 +148,8 @@ data class DownloadTaskEntity(
     val supportsRanges: Boolean = false,
     val requestedConnections: Int = 8,
     val activeConnections: Int = 0,
+    val laneMode: String = LaneMode.GRADUAL_STEP.name,
+    val safeSwitchEnabled: Boolean = true,
     val eTag: String? = null,
     val lastModified: String? = null,
     val customHeadersSerialized: String = "",
@@ -150,6 +185,9 @@ data class DownloadTaskEntity(
 
     val priorityEnum: QueuePriority
         get() = QueuePriority.fromLevel(priority)
+
+    val laneModeEnum: LaneMode
+        get() = LaneMode.fromKey(laneMode)
 
     val checksumStatusEnum: ChecksumStatus
         get() = runCatching { ChecksumStatus.valueOf(checksumStatus) }.getOrDefault(ChecksumStatus.NONE)

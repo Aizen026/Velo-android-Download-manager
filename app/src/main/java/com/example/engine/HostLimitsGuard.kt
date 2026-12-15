@@ -21,7 +21,7 @@ class HostLimitsGuard(private val repository: DownloadRepository) {
         if (existing != null) {
             min(requested, existing.maxAllowedConnections).coerceAtLeast(1)
         } else {
-            requested.coerceIn(1, 16)
+            requested.coerceIn(1, SegmentPlanner.MAX_USER_LANES)
         }
     }
 
@@ -68,6 +68,39 @@ class HostLimitsGuard(private val repository: DownloadRepository) {
     }
 
     /**
+     * Records an exact Safe Switch lane lock (e.g. lane 4 triggered 403/429/reset while lanes 1–3
+     * were healthy, so lock this host at 3 lanes without killing healthy lanes).
+     */
+    suspend fun recordSafeSwitchLock(
+        host: String,
+        safeCap: Int,
+        statusCode: Int,
+        retryAfterHeader: String? = null
+    ): HostLimitEntity = mutex.withLock {
+        val now = System.currentTimeMillis()
+        val existing = repository.getHostLimit(host)
+        val clampedCap = safeCap.coerceIn(1, SegmentPlanner.MAX_USER_LANES)
+        val lockedCap = existing?.let { min(it.maxAllowedConnections, clampedCap) } ?: clampedCap
+        val hits = (existing?.throttleHits ?: 0) + 1
+        val parsedRetryAfter = RetryAfterParser.parseDelaySeconds(retryAfterHeader)
+        val backoffSec = parsedRetryAfter ?: (2L * hits.coerceAtMost(4)).coerceAtMost(12L)
+
+        val updated = HostLimitEntity(
+            host = host,
+            maxAllowedConnections = lockedCap,
+            throttleHits = hits,
+            lastStatusCode = statusCode,
+            lastThrottledAt = now,
+            backoffUntil = now + backoffSec * 1000L,
+            consecutiveHealthyRuns = 0,
+            lastHealthyAt = existing?.lastHealthyAt ?: 0L,
+            lastRetryAfterSec = parsedRetryAfter ?: 0L
+        )
+        repository.upsertHostLimit(updated)
+        updated
+    }
+
+    /**
      * Automatic host-limit recovery: after a host completes clean transfers without throttling
      * past a cooldown period, step its ceiling up by +1 until fully restored.
      */
@@ -90,7 +123,7 @@ class HostLimitsGuard(private val repository: DownloadRepository) {
             }
 
             val nextCap = existing.maxAllowedConnections + 1
-            if (nextCap >= 16) {
+            if (nextCap >= SegmentPlanner.MAX_USER_LANES) {
                 repository.resetHostLimit(host)
                 return@withLock null
             }

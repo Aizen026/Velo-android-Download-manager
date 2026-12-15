@@ -80,6 +80,7 @@ import com.example.data.model.DownloadStatus
 import com.example.data.model.DownloadTaskWithSegments
 import com.example.data.model.Formatters
 import com.example.data.model.HostLimitEntity
+import com.example.data.model.LaneMode
 import com.example.data.model.QueuePriority
 import com.example.data.prefs.AppPreferences
 import com.example.engine.DeviceEnvironmentState
@@ -807,6 +808,9 @@ private fun DownloadItemCard(
                     if (task.priorityEnum == QueuePriority.HIGH) {
                         StreamPillBadge(text = "HIGH", color = MaterialTheme.colorScheme.primary)
                     }
+                    if (telemetry?.safeSwitchTripped == true && status == DownloadStatus.DOWNLOADING) {
+                        StreamPillBadge(text = "SAFE ${telemetry.safeLaneCap}L", color = glass.warning)
+                    }
                 }
                 Spacer(Modifier.height(2.dp))
                 // High-info file metadata line
@@ -814,14 +818,25 @@ private fun DownloadItemCard(
                     add(sourceHost)
                     task.protocol?.let { add(it) }
                     if (task.supportsRanges) {
-                        val lanes = if (status == DownloadStatus.DOWNLOADING) {
-                            "${activeWorkers.coerceAtLeast(1)}/${task.requestedConnections}L"
-                        } else {
-                            "${task.requestedConnections}L"
+                        val modeTag = when (task.laneModeEnum) {
+                            LaneMode.SINGLE_FIXED -> "1L FIXED"
+                            LaneMode.FIXED_CUSTOM -> if (status == DownloadStatus.DOWNLOADING) {
+                                "${activeWorkers.coerceAtLeast(1)}/${task.requestedConnections}L"
+                            } else {
+                                "${task.requestedConnections}L FIXED"
+                            }
+                            LaneMode.GRADUAL_STEP -> if (status == DownloadStatus.DOWNLOADING) {
+                                "${activeWorkers.coerceAtLeast(1)}/${task.requestedConnections}L 1→N"
+                            } else {
+                                "1→${task.requestedConnections}L"
+                            }
                         }
-                        add(lanes)
+                        add(modeTag)
                     } else {
                         add("1L")
+                    }
+                    if (task.safeSwitchEnabled && telemetry?.safeSwitchTripped != true) {
+                        add("SAFE")
                     }
                     if (mirrorCount > 0) add("+${mirrorCount}M")
                 }.joinToString(" · ")

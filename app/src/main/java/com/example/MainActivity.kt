@@ -487,6 +487,8 @@ private fun SlipstreamAppRoot(viewModel: SlipstreamViewModel) {
                                     onScheduleWindowChange = viewModel::setScheduleWindow,
                                     onMultiSocketModeChange = viewModel::setMultiSocketMode,
                                     onAdaptiveLaneAimdChange = viewModel::setAdaptiveLaneAimd,
+                                    onDefaultLaneModeChange = viewModel::setDefaultLaneMode,
+                                    onSafeSwitchChange = viewModel::setSafeSwitchEnabled,
                                     onResetHostLimit = viewModel::resetHostLimit,
                                     onClearAllHostLimits = viewModel::clearAllHostLimits
                                 )
@@ -503,6 +505,8 @@ private fun SlipstreamAppRoot(viewModel: SlipstreamViewModel) {
                     onUrlChange = viewModel::updateAddUrl,
                     onFileNameChange = viewModel::updateAddFileName,
                     onConnectionsChange = viewModel::updateAddConnections,
+                    onLaneModeChange = viewModel::updateAddLaneMode,
+                    onSafeSwitchChange = viewModel::updateAddSafeSwitch,
                     onPriorityChange = viewModel::updateAddPriority,
                     onCustomHeadersChange = viewModel::updateAddCustomHeaders,
                     onMirrorUrlsChange = viewModel::updateAddMirrorUrls,

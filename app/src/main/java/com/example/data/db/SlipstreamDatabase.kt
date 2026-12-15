@@ -4,6 +4,8 @@ import android.content.Context
 import androidx.room.Database
 import androidx.room.Room
 import androidx.room.RoomDatabase
+import androidx.room.migration.Migration
+import androidx.sqlite.db.SupportSQLiteDatabase
 import com.example.data.model.DownloadSegmentEntity
 import com.example.data.model.DownloadTaskEntity
 import com.example.data.model.HostLimitEntity
@@ -14,7 +16,7 @@ import com.example.data.model.HostLimitEntity
         DownloadSegmentEntity::class,
         HostLimitEntity::class
     ],
-    version = 3,
+    version = 4,
     exportSchema = false
 )
 abstract class SlipstreamDatabase : RoomDatabase() {
@@ -24,13 +26,21 @@ abstract class SlipstreamDatabase : RoomDatabase() {
         @Volatile
         private var INSTANCE: SlipstreamDatabase? = null
 
+        private val MIGRATION_3_4 = object : Migration(3, 4) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE download_tasks ADD COLUMN laneMode TEXT NOT NULL DEFAULT 'GRADUAL_STEP'")
+                db.execSQL("ALTER TABLE download_tasks ADD COLUMN safeSwitchEnabled INTEGER NOT NULL DEFAULT 1")
+            }
+        }
+
         fun getInstance(context: Context): SlipstreamDatabase {
             return INSTANCE ?: synchronized(this) {
                 INSTANCE ?: Room.databaseBuilder(
                     context.applicationContext,
                     SlipstreamDatabase::class.java,
                     "slipstream_downloads.db"
-                ).fallbackToDestructiveMigration(true)
+                ).addMigrations(MIGRATION_3_4)
+                    .fallbackToDestructiveMigration(true)
                     .build()
                     .also { INSTANCE = it }
             }

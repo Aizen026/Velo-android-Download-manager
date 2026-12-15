@@ -12,6 +12,7 @@ import com.example.data.model.DownloadStatus
 import com.example.data.model.DownloadTaskEntity
 import com.example.data.model.DownloadTaskWithSegments
 import com.example.data.model.HostLimitEntity
+import com.example.data.model.LaneMode
 import com.example.data.model.ProbeResult
 import com.example.data.model.QueuePriority
 import com.example.data.model.UserAgentProfile
@@ -60,6 +61,8 @@ data class AddDownloadUiState(
     val urlInput: String = "",
     val fileNameInput: String = "",
     val connections: Int = 6,
+    val laneMode: LaneMode = LaneMode.GRADUAL_STEP,
+    val safeSwitchEnabled: Boolean = true,
     val priority: QueuePriority = QueuePriority.NORMAL,
     val customHeadersInput: String = "",
     val mirrorUrlsInput: String = "",
@@ -178,6 +181,8 @@ class SlipstreamViewModel(application: Application) : AndroidViewModel(applicati
                         val retryText = if (event.retryAfterSec > 0L) " · Retry-After ${event.retryAfterSec}s" else ""
                         "HostLimits: ${event.host} ($codeText$retryText) → ${event.newCap} lanes"
                     }
+                    is EngineEvent.SafeSwitchEngaged ->
+                        "Safe Switch: ${event.host} (${event.reason}) → locked at ${event.lockedLanes} lane(s) to prevent block"
                     is EngineEvent.HostRecovered ->
                         "HostLimits recovered: ${event.host} raised to ${event.newCap} lanes"
                     is EngineEvent.WorkStolen -> null
@@ -227,12 +232,14 @@ class SlipstreamViewModel(application: Application) : AndroidViewModel(applicati
         prefillHeaders: String = "",
         prefillFileName: String = ""
     ) {
-        val defaultConn = preferences.value.defaultConnections
+        val prefs = preferences.value
         _addSheetState.value = AddDownloadUiState(
             isVisible = true,
             urlInput = prefillUrl,
             fileNameInput = prefillFileName,
-            connections = defaultConn,
+            connections = prefs.defaultConnections,
+            laneMode = prefs.defaultLaneMode,
+            safeSwitchEnabled = prefs.safeSwitchEnabled,
             priority = QueuePriority.NORMAL,
             customHeadersInput = prefillHeaders,
             mirrorUrlsInput = "",
@@ -272,7 +279,21 @@ class SlipstreamViewModel(application: Application) : AndroidViewModel(applicati
     }
 
     fun updateAddConnections(count: Int) {
-        _addSheetState.update { it.copy(connections = count.coerceIn(1, 16)) }
+        _addSheetState.update { it.copy(connections = count.coerceIn(1, SegmentPlanner.MAX_USER_LANES)) }
+    }
+
+    fun updateAddLaneMode(mode: LaneMode) {
+        _addSheetState.update { state ->
+            val adjustedConnections = when (mode) {
+                LaneMode.SINGLE_FIXED -> state.connections
+                LaneMode.FIXED_CUSTOM, LaneMode.GRADUAL_STEP -> state.connections.coerceAtLeast(2)
+            }
+            state.copy(laneMode = mode, connections = adjustedConnections)
+        }
+    }
+
+    fun updateAddSafeSwitch(enabled: Boolean) {
+        _addSheetState.update { it.copy(safeSwitchEnabled = enabled) }
     }
 
     fun updateAddPriority(priority: QueuePriority) {
@@ -307,13 +328,26 @@ class SlipstreamViewModel(application: Application) : AndroidViewModel(applicati
             result.fold(
                 onSuccess = { probe ->
                     val existingCap = repository.getHostLimit(probe.host)?.maxAllowedConnections
-                    val requested = existingCap?.let { minOf(_addSheetState.value.connections, it) }
-                        ?: _addSheetState.value.connections
-                    val suggestedLanes = SegmentPlanner.computeOptimalLanes(
-                        totalBytes = probe.contentLength,
-                        requestedConnections = requested,
-                        supportsRanges = probe.supportsRanges
-                    )
+                    val currentState = _addSheetState.value
+                    val suggestedLanes = when {
+                        !probe.supportsRanges -> 1
+                        currentState.laneMode == LaneMode.SINGLE_FIXED -> currentState.connections
+                        currentState.laneMode == LaneMode.FIXED_CUSTOM && !currentState.safeSwitchEnabled ->
+                            currentState.connections.coerceIn(1, SegmentPlanner.MAX_USER_LANES)
+                        else -> {
+                            val capped = if (currentState.safeSwitchEnabled && existingCap != null) {
+                                minOf(currentState.connections, existingCap)
+                            } else {
+                                currentState.connections
+                            }
+                            SegmentPlanner.computeOptimalLanes(
+                                totalBytes = probe.contentLength,
+                                requestedConnections = capped,
+                                supportsRanges = probe.supportsRanges,
+                                strictFixed = true
+                            )
+                        }
+                    }
                     _addSheetState.update { state ->
                         state.copy(
                             fileNameInput = state.fileNameInput.ifBlank { probe.fileName },
@@ -357,14 +391,22 @@ class SlipstreamViewModel(application: Application) : AndroidViewModel(applicati
             val mimeType = probe?.mimeType ?: "application/octet-stream"
             val category = probe?.category ?: DownloadCategory.classify(resolvedFileName, mimeType)
             val supportsRanges = probe?.supportsRanges ?: true
-            val requestedLanes = if (probe != null) {
-                SegmentPlanner.computeOptimalLanes(
-                    totalBytes = probe.contentLength,
-                    requestedConnections = state.connections,
-                    supportsRanges = probe.supportsRanges
-                )
-            } else {
-                state.connections.coerceIn(1, 16)
+            val effectiveMode = if (!supportsRanges) LaneMode.SINGLE_FIXED else state.laneMode
+            val requestedLanes = when (effectiveMode) {
+                LaneMode.SINGLE_FIXED -> 1
+                LaneMode.FIXED_CUSTOM, LaneMode.GRADUAL_STEP -> {
+                    val userCount = state.connections.coerceIn(1, SegmentPlanner.MAX_USER_LANES)
+                    if (probe != null) {
+                        SegmentPlanner.computeOptimalLanes(
+                            totalBytes = probe.contentLength,
+                            requestedConnections = userCount,
+                            supportsRanges = probe.supportsRanges,
+                            strictFixed = true
+                        )
+                    } else {
+                        userCount
+                    }
+                }
             }
 
             val entity = DownloadTaskEntity(
@@ -379,6 +421,8 @@ class SlipstreamViewModel(application: Application) : AndroidViewModel(applicati
                 status = if (startImmediately) DownloadStatus.QUEUED.name else DownloadStatus.PAUSED.name,
                 supportsRanges = supportsRanges,
                 requestedConnections = requestedLanes,
+                laneMode = effectiveMode.name,
+                safeSwitchEnabled = state.safeSwitchEnabled,
                 eTag = probe?.eTag,
                 lastModified = probe?.lastModified,
                 customHeadersSerialized = state.customHeadersInput.trim(),
@@ -396,7 +440,13 @@ class SlipstreamViewModel(application: Application) : AndroidViewModel(applicati
             val newId = repository.insertTask(entity)
             if (startImmediately) {
                 engine.enqueueAndSchedule(newId)
-                _snackbarMessages.tryEmit("Started $resolvedFileName ($requestedLanes lanes)")
+                val modeSummary = when (effectiveMode) {
+                    LaneMode.SINGLE_FIXED -> "1 fixed lane"
+                    LaneMode.FIXED_CUSTOM -> "$requestedLanes fixed lanes"
+                    LaneMode.GRADUAL_STEP -> "1→$requestedLanes gradual"
+                }
+                val safeTag = if (state.safeSwitchEnabled) " · Safe Switch" else ""
+                _snackbarMessages.tryEmit("Started $resolvedFileName ($modeSummary$safeTag)")
             } else {
                 _snackbarMessages.tryEmit("Added $resolvedFileName (paused)")
             }
@@ -573,6 +623,8 @@ class SlipstreamViewModel(application: Application) : AndroidViewModel(applicati
     fun setScheduleWindow(startHour: Int, endHour: Int) { viewModelScope.launch { prefsRepo.setScheduleWindow(startHour, endHour) } }
     fun setMultiSocketMode(enabled: Boolean) { viewModelScope.launch { prefsRepo.setMultiSocketMode(enabled) } }
     fun setAdaptiveLaneAimd(enabled: Boolean) { viewModelScope.launch { prefsRepo.setAdaptiveLaneAimd(enabled) } }
+    fun setDefaultLaneMode(mode: LaneMode) { viewModelScope.launch { prefsRepo.setDefaultLaneMode(mode) } }
+    fun setSafeSwitchEnabled(enabled: Boolean) { viewModelScope.launch { prefsRepo.setSafeSwitchEnabled(enabled) } }
 
     fun resetHostLimit(host: String) {
         viewModelScope.launch {

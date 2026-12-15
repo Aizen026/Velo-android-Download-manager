@@ -50,6 +50,7 @@ import androidx.compose.ui.unit.dp
 import com.example.R
 import com.example.data.model.Formatters
 import com.example.data.model.HostLimitEntity
+import com.example.data.model.LaneMode
 import com.example.data.model.UserAgentProfile
 import com.example.data.prefs.AppPreferences
 import com.example.engine.DeviceEnvironmentState
@@ -89,6 +90,8 @@ fun SettingsScreen(
     onScheduleWindowChange: (Int, Int) -> Unit,
     onMultiSocketModeChange: (Boolean) -> Unit,
     onAdaptiveLaneAimdChange: (Boolean) -> Unit,
+    onDefaultLaneModeChange: (LaneMode) -> Unit,
+    onSafeSwitchChange: (Boolean) -> Unit,
     onResetHostLimit: (String) -> Unit,
     onClearAllHostLimits: () -> Unit,
     modifier: Modifier = Modifier
@@ -229,18 +232,82 @@ fun SettingsScreen(
                 Text(text = "Speed & Anti-Throttle Engine", style = MaterialTheme.typography.titleMedium)
                 Spacer(Modifier.height(12.dp))
 
+                Text("Default Lane Strategy", style = MaterialTheme.typography.bodyMedium)
+                Spacer(Modifier.height(6.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    LaneMode.entries.forEach { mode ->
+                        val selected = preferences.defaultLaneMode == mode
+                        Surface(
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(48.dp)
+                                .testTag("settings_lane_mode_${mode.key}"),
+                            shape = RoundedCornerShape(10.dp),
+                            color = if (selected) MaterialTheme.colorScheme.primaryContainer else Color.Transparent,
+                            border = BorderStroke(
+                                1.dp,
+                                if (selected) MaterialTheme.colorScheme.primary else glass.glassBorder
+                            ),
+                            onClick = { onDefaultLaneModeChange(mode) }
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .padding(horizontal = 4.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    text = mode.label,
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
+                    }
+                }
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    text = preferences.defaultLaneMode.description,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+
+                Spacer(Modifier.height(8.dp))
+                MinimalSettingToggle(
+                    title = "Safe Switch (Anti-Block Guard)",
+                    subtitle = "Auto-freeze ramp-up & drop extra lanes on 429/503/403 or resets so healthy lanes don't get blocked",
+                    checked = preferences.safeSwitchEnabled,
+                    onCheckedChange = onSafeSwitchChange,
+                    testTag = "settings_safe_switch_toggle"
+                )
+                MinimalHairlineDivider()
+                Spacer(Modifier.height(10.dp))
+
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
-                    Text("Default Parallel Lanes", style = MaterialTheme.typography.bodyMedium)
-                    Text("${preferences.defaultConnections} lanes", style = StreamMonoSmall, color = MaterialTheme.colorScheme.primary)
+                    Text(
+                        text = if (preferences.defaultLaneMode == LaneMode.GRADUAL_STEP) "Default Gradual Lane Cap" else "Default Parallel Lanes",
+                        style = MaterialTheme.typography.bodyMedium
+                    )
+                    Text(
+                        text = if (preferences.defaultLaneMode == LaneMode.SINGLE_FIXED) "1 fixed" else "${preferences.defaultConnections} lanes",
+                        style = StreamMonoSmall,
+                        color = MaterialTheme.colorScheme.primary
+                    )
                 }
                 Slider(
-                    value = preferences.defaultConnections.toFloat(),
+                    value = preferences.defaultConnections.coerceIn(1, 32).toFloat(),
                     onValueChange = { onDefaultConnectionsChange(it.roundToInt()) },
-                    valueRange = 1f..16f,
-                    steps = 14,
+                    valueRange = 1f..32f,
+                    steps = 30,
+                    enabled = preferences.defaultLaneMode != LaneMode.SINGLE_FIXED,
                     modifier = Modifier.testTag("settings_connections_slider")
                 )
 

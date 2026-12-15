@@ -6,6 +6,7 @@ import com.example.data.model.DownloadSegmentEntity
 import com.example.data.model.DownloadStatus
 import com.example.data.model.DownloadTaskEntity
 import com.example.data.model.Formatters
+import com.example.data.model.LaneMode
 import com.example.data.model.SegmentStatus
 import com.example.data.prefs.AppPreferences
 import com.example.data.prefs.PreferencesRepository
@@ -63,12 +64,15 @@ data class TaskTelemetry(
     val stallRecoveries: Int = 0,
     val hedgedCompletions: Int = 0,
     val activeSourceHost: String = "",
+    val safeSwitchTripped: Boolean = false,
+    val safeLaneCap: Int = 0,
     val speedHistory: List<Long> = emptyList(),
     val liveSegments: List<LiveSegmentSnapshot> = emptyList()
 )
 
 sealed interface EngineEvent {
     data class HostThrottled(val host: String, val newCap: Int, val statusCode: Int, val retryAfterSec: Long = 0L) : EngineEvent
+    data class SafeSwitchEngaged(val host: String, val lockedLanes: Int, val reason: String) : EngineEvent
     data class HostRecovered(val host: String, val newCap: Int) : EngineEvent
     data class WorkStolen(val taskId: Long, val newSegmentIndex: Int) : EngineEvent
     data class MirrorSwitched(val fileName: String, val newHost: String) : EngineEvent
@@ -504,19 +508,37 @@ class SlipstreamEngine(
             return
         }
 
-        // Size-aware segment planning + learned HostLimits cap
-        val hostCap = hostLimitsGuard.getEffectiveConnections(task.host, task.requestedConnections)
-        val effectiveConnections = SegmentPlanner.computeOptimalLanes(
-            totalBytes = task.totalBytes,
-            requestedConnections = hostCap,
-            supportsRanges = task.supportsRanges
-        )
+        // Lane mode planning: 1 Fixed, Fixed Custom (exact user lanes), or Gradual 1->2->3...
+        val laneMode = task.laneModeEnum
+        val safeSwitchOn = task.safeSwitchEnabled
+        val requestedForMode = when (laneMode) {
+            LaneMode.SINGLE_FIXED -> 1
+            LaneMode.FIXED_CUSTOM, LaneMode.GRADUAL_STEP -> {
+                val baseReq = task.requestedConnections.coerceIn(1, SegmentPlanner.MAX_USER_LANES)
+                if (safeSwitchOn) hostLimitsGuard.getEffectiveConnections(task.host, baseReq) else baseReq
+            }
+        }
+        val effectiveConnections = when (laneMode) {
+            LaneMode.SINGLE_FIXED -> 1
+            LaneMode.FIXED_CUSTOM, LaneMode.GRADUAL_STEP -> SegmentPlanner.computeOptimalLanes(
+                totalBytes = task.totalBytes,
+                requestedConnections = requestedForMode,
+                supportsRanges = task.supportsRanges,
+                strictFixed = true
+            )
+        }
 
         var segments = repository.getSegmentsForTask(taskId)
         val existingFileValid = stagingFile.exists() && segments.isNotEmpty()
         if (!existingFileValid) {
             repository.deleteSegmentsForTask(taskId)
-            segments = createInitialSegments(task, effectiveConnections)
+            // Gradual 1->2->3 starts with 1 segment and dynamically splits on each verified step-up;
+            // Fixed Custom creates all user-chosen lanes up front; 1 Fixed strictly uses 1 segment.
+            val initialSegmentCount = when (laneMode) {
+                LaneMode.SINGLE_FIXED, LaneMode.GRADUAL_STEP -> 1
+                LaneMode.FIXED_CUSTOM -> effectiveConnections
+            }
+            segments = createInitialSegments(task, initialSegmentCount)
             val ids = repository.insertSegments(segments)
             segments = segments.mapIndexed { idx, seg -> seg.copy(id = ids[idx]) }
         } else {
@@ -531,7 +553,7 @@ class SlipstreamEngine(
             taskId = taskId,
             status = DownloadStatus.DOWNLOADING.name,
             errorMessage = null,
-            activeConnections = effectiveConnections,
+            activeConnections = if (laneMode == LaneMode.GRADUAL_STEP) 1 else effectiveConnections,
             autoPausedReason = null
         )
 
@@ -547,11 +569,16 @@ class SlipstreamEngine(
         }
 
         val activeSourceRef = AtomicReference(task.activeSourceUrl?.takeIf { it.isNotBlank() } ?: task.url)
+        val enableWorkStealing = when (laneMode) {
+            LaneMode.SINGLE_FIXED -> false
+            LaneMode.GRADUAL_STEP -> task.supportsRanges && task.totalBytes > 0L
+            LaneMode.FIXED_CUSTOM -> prefs.workStealingEnabled && task.supportsRanges && task.totalBytes > 0L
+        }
         val coordinator = SegmentCoordinator(
             task = task,
             initialSegments = segments,
             repository = repository,
-            workStealingEnabled = prefs.workStealingEnabled && task.supportsRanges && task.totalBytes > 0L,
+            workStealingEnabled = enableWorkStealing,
             maxWorkers = AtomicInteger(effectiveConnections),
             workStealCounter = AtomicInteger(task.workStealCount)
         )
@@ -821,6 +848,8 @@ class SlipstreamEngine(
                         stallRecoveries = coordinator.stallRecoveryCount.get(),
                         hedgedCompletions = coordinator.hedgeCount.get(),
                         activeSourceHost = currentSourceHost,
+                        safeSwitchTripped = coordinator.safeSwitchTripped.get(),
+                        safeLaneCap = coordinator.maxWorkers.get(),
                         speedHistory = history.toList(),
                         liveSegments = snapshots
                     ))
@@ -832,6 +861,8 @@ class SlipstreamEngine(
                 }
             }
         }
+
+        val laneMode = task.laneModeEnum
 
         // Stalled-Lane Watchdog + 99% Tail Hedging coroutine
         val watchdogJob = if (prefs.stalledWatchdogEnabled) {
@@ -848,8 +879,8 @@ class SlipstreamEngine(
                         coordinator.stallRecoveryCount.incrementAndGet()
                     }
 
-                    // 2. Speculative 99% tail hedging for the last lagging segment
-                    if (task.supportsRanges && task.totalBytes > 0L) {
+                    // 2. Speculative 99% tail hedging (disabled in 1 Fixed lane mode to stay strictly single-lane)
+                    if (laneMode != LaneMode.SINGLE_FIXED && task.supportsRanges && task.totalBytes > 0L) {
                         val tailCandidate = coordinator.findSlowTailCandidate(now, coordinator.currentSpeedBytesPerSec.get())
                         if (tailCandidate != null && tailCandidate.isHedged.compareAndSet(false, true)) {
                             launch {
@@ -868,28 +899,104 @@ class SlipstreamEngine(
             }
         } else null
 
+        // True sequential Gradual Step Controller: 1 -> 2 -> 3 -> 4 ... after proving healthy data flow
+        val gradualRampJob = if (laneMode == LaneMode.GRADUAL_STEP && workerSlots > 1) {
+            launch {
+                // Wait for lane 1 to connect and deliver real bytes before opening lane 2
+                var waitedMs = 0L
+                while (isActive && !coordinator.hasReceivedData.get() && waitedMs < 4_500L) {
+                    if (coordinator.rampFrozen.get() || pausingTasks.contains(task.id) || coordinator.isAllComplete()) {
+                        return@launch
+                    }
+                    delay(200L)
+                    waitedMs += 200L
+                }
+
+                var lastMeasuredSpeed = 0L
+                var plateauSteps = 0
+
+                while (isActive &&
+                    !coordinator.rampFrozen.get() &&
+                    !pausingTasks.contains(task.id) &&
+                    coordinator.unlockedWorkers.get() < coordinator.maxWorkers.get()
+                ) {
+                    val bytesBefore = coordinator.totalDownloadedBytes()
+                    val stallsBefore = coordinator.stallRecoveryCount.get()
+                    delay(GRADUAL_STEP_INTERVAL_MS)
+
+                    if (coordinator.rampFrozen.get() ||
+                        pausingTasks.contains(task.id) ||
+                        coordinator.linkExpiredStatusCode != null ||
+                        coordinator.needsSingleStreamRestart ||
+                        coordinator.isAllComplete()
+                    ) {
+                        break
+                    }
+                    if (!coordinator.hasSplittableWork()) {
+                        break
+                    }
+
+                    val bytesAfter = coordinator.totalDownloadedBytes()
+                    val stallsAfter = coordinator.stallRecoveryCount.get()
+                    val madeHealthyProgress = bytesAfter > bytesBefore && stallsAfter == stallsBefore
+                    if (!madeHealthyProgress) {
+                        // Hold steady at current lane count until active lanes are flowing cleanly
+                        continue
+                    }
+
+                    val currentUnlocked = coordinator.unlockedWorkers.get()
+                    if (prefs.adaptiveLaneAimd && currentUnlocked >= 4) {
+                        val currentSpeed = coordinator.currentSpeedBytesPerSec.get()
+                        if (lastMeasuredSpeed >= AIMD_MIN_SPEED_BYTES && currentSpeed < (lastMeasuredSpeed * 1.05).toLong()) {
+                            plateauSteps++
+                            if (plateauSteps >= 2) {
+                                coordinator.rampFrozen.set(true)
+                                coordinator.maxWorkers.updateAndGet { cur -> minOf(cur, currentUnlocked) }
+                                break
+                            }
+                        } else if (currentSpeed > lastMeasuredSpeed) {
+                            plateauSteps = 0
+                        }
+                        lastMeasuredSpeed = currentSpeed
+                    }
+
+                    if (currentUnlocked < coordinator.maxWorkers.get() && !coordinator.rampFrozen.get()) {
+                        coordinator.unlockedWorkers.incrementAndGet()
+                    }
+                }
+            }
+        } else null
+
         try {
-            val aimdLastSpeed = java.util.concurrent.atomic.AtomicLong(0L)
-            val aimdPlateauCount = AtomicInteger(0)
             val workers = List(workerSlots) { workerIdx ->
                 launch {
-                    // Gradual lane ramp-up with optional throughput-guided AIMD plateau detection
-                    if (prefs.gradualRampUpEnabled && workerIdx >= 2) {
-                        delay((workerIdx - 1) * RAMP_UP_STEP_MS)
-                        if (prefs.adaptiveLaneAimd && workerIdx >= 4) {
-                            val currentSpeed = coordinator.currentSpeedBytesPerSec.get()
-                            val prevSpeed = aimdLastSpeed.getAndSet(currentSpeed)
-                            if (prevSpeed >= AIMD_MIN_SPEED_BYTES && currentSpeed < (prevSpeed * 1.05).toLong()) {
-                                val plateaus = aimdPlateauCount.incrementAndGet()
-                                if (plateaus >= 2) {
-                                    coordinator.maxWorkers.updateAndGet { cur -> minOf(cur, workerIdx) }
+                    when (laneMode) {
+                        LaneMode.SINGLE_FIXED -> {
+                            if (workerIdx > 0) return@launch
+                        }
+                        LaneMode.GRADUAL_STEP -> {
+                            // Wait until the Gradual Step Controller unlocks this lane (1->2, 2->3, 3->4...)
+                            while (isActive && workerIdx >= coordinator.unlockedWorkers.get()) {
+                                if (coordinator.rampFrozen.get() ||
+                                    workerIdx >= coordinator.maxWorkers.get() ||
+                                    coordinator.isAllComplete() ||
+                                    coordinator.linkExpiredStatusCode != null ||
+                                    coordinator.needsSingleStreamRestart ||
+                                    pausingTasks.contains(task.id)
+                                ) {
                                     return@launch
                                 }
-                            } else if (currentSpeed > prevSpeed) {
-                                aimdPlateauCount.set(0)
+                                delay(120L)
+                            }
+                        }
+                        LaneMode.FIXED_CUSTOM -> {
+                            // Open all user-chosen lanes right away (tiny micro-stagger only when Safe Switch is ON)
+                            if (task.safeSwitchEnabled && workerIdx >= 1) {
+                                delay(workerIdx.coerceAtMost(12) * FIXED_SAFE_STAGGER_MS)
                             }
                         }
                     }
+
                     workerLoop(
                         workerSlotIndex = workerIdx,
                         task = task,
@@ -906,6 +1013,7 @@ class SlipstreamEngine(
             }
             workers.forEach { it.join() }
         } finally {
+            gradualRampJob?.cancel()
             watchdogJob?.cancel()
             telemetryJob.cancel()
             // Ensure OS page cache is committed to flash storage before checkpointing/finalizing
@@ -967,6 +1075,31 @@ class SlipstreamEngine(
                 coordinator.releaseSegment(segment, SegmentStatus.PAUSED)
                 throw ce
             } catch (e: LinkExpiredException) {
+                // Safe Switch 403 Concurrency Shield: many servers return HTTP 403 when per-IP
+                // parallel connections exceed their limit. If healthy lanes are already running,
+                // sacrifice only the offending extra lane(s) so active lanes stay unblocked!
+                val activeNow = activeWorkerCount.get()
+                if (task.safeSwitchEnabled &&
+                    e.statusCode == 403 &&
+                    (activeNow > 1 || (workerSlotIndex > 0 && coordinator.hasReceivedData.get()))
+                ) {
+                    val safeCap = engageSafeSwitch(
+                        coordinator = coordinator,
+                        host = currentHost,
+                        workerSlotIndex = workerSlotIndex,
+                        activeNow = activeNow,
+                        statusCode = 403,
+                        retryAfterHeader = null,
+                        reason = "HTTP 403 lane limit"
+                    )
+                    coordinator.releaseSegment(segment, SegmentStatus.PENDING)
+                    if (workerSlotIndex >= safeCap) {
+                        return
+                    }
+                    delay(RetryBackoff.computeJitteredDelayMs(1, baseMs = 1_200L, maxMs = 4_000L))
+                    continue
+                }
+
                 // If a pinned redirect CDN URL expired, retry once against the original source URL before failing
                 if (resolvedCdnUrlRef.getAndSet(null) != null && currentSourceUrl != activeSourceRef.get()) {
                     coordinator.releaseSegment(segment, SegmentStatus.PENDING)
@@ -982,33 +1115,56 @@ class SlipstreamEngine(
                     return
                 }
             } catch (e: ThrottleException) {
-                val updatedLimit = hostLimitsGuard.recordThrottleEvent(
-                    host = currentHost,
-                    currentActiveWorkers = activeWorkerCount.get().coerceAtLeast(1),
-                    statusCode = e.statusCode,
-                    retryAfterHeader = e.retryAfterHeader
-                )
-                coordinator.maxWorkers.set(updatedLimit.maxAllowedConnections)
-                coordinator.releaseSegment(segment, SegmentStatus.PENDING)
-                _events.tryEmit(
-                    EngineEvent.HostThrottled(
+                val activeNow = activeWorkerCount.get().coerceAtLeast(1)
+                if (task.safeSwitchEnabled) {
+                    val safeCap = engageSafeSwitch(
+                        coordinator = coordinator,
                         host = currentHost,
-                        newCap = updatedLimit.maxAllowedConnections,
+                        workerSlotIndex = workerSlotIndex,
+                        activeNow = activeNow,
                         statusCode = e.statusCode,
-                        retryAfterSec = updatedLimit.lastRetryAfterSec
+                        retryAfterHeader = e.retryAfterHeader,
+                        reason = "HTTP ${e.statusCode} throttle"
                     )
-                )
-                // Attempt mirror failover if available on throttle
-                if (trySwitchToNextMirror(task, mirrorCandidates, mirrorIndex, activeSourceRef, prefs)) {
-                    resolvedCdnUrlRef.set(null)
-                }
+                    coordinator.releaseSegment(segment, SegmentStatus.PENDING)
+                    if (trySwitchToNextMirror(task, mirrorCandidates, mirrorIndex, activeSourceRef, prefs)) {
+                        resolvedCdnUrlRef.set(null)
+                    }
+                    if (workerSlotIndex >= safeCap) {
+                        // Exit extra lane immediately so healthy anchor lanes finish unblocked
+                        return
+                    }
+                    val backoffMs = hostLimitsGuard.getBackoffDelayMs(currentHost).coerceIn(1_000L, 20_000L)
+                    val jitteredWait = (backoffMs * (0.85 + kotlin.random.Random.nextDouble() * 0.35)).toLong()
+                    delay(jitteredWait)
+                } else {
+                    val updatedLimit = hostLimitsGuard.recordThrottleEvent(
+                        host = currentHost,
+                        currentActiveWorkers = activeNow,
+                        statusCode = e.statusCode,
+                        retryAfterHeader = e.retryAfterHeader
+                    )
+                    coordinator.maxWorkers.set(updatedLimit.maxAllowedConnections)
+                    coordinator.releaseSegment(segment, SegmentStatus.PENDING)
+                    _events.tryEmit(
+                        EngineEvent.HostThrottled(
+                            host = currentHost,
+                            newCap = updatedLimit.maxAllowedConnections,
+                            statusCode = e.statusCode,
+                            retryAfterSec = updatedLimit.lastRetryAfterSec
+                        )
+                    )
+                    if (trySwitchToNextMirror(task, mirrorCandidates, mirrorIndex, activeSourceRef, prefs)) {
+                        resolvedCdnUrlRef.set(null)
+                    }
 
-                if (workerSlotIndex >= updatedLimit.maxAllowedConnections) {
-                    return
+                    if (workerSlotIndex >= updatedLimit.maxAllowedConnections) {
+                        return
+                    }
+                    val baseWait = (updatedLimit.backoffUntil - System.currentTimeMillis()).coerceIn(1_000L, 20_000L)
+                    val jitteredWait = (baseWait * (0.85 + kotlin.random.Random.nextDouble() * 0.35)).toLong()
+                    delay(jitteredWait)
                 }
-                val baseWait = (updatedLimit.backoffUntil - System.currentTimeMillis()).coerceIn(1_000L, 20_000L)
-                val jitteredWait = (baseWait * (0.85 + kotlin.random.Random.nextDouble() * 0.35)).toLong()
-                delay(jitteredWait)
             } catch (e: IOException) {
                 if (!currentCoroutineContext().isActive || pausingTasks.contains(task.id)) {
                     runCatching { channel.force(false) }
@@ -1033,6 +1189,31 @@ class SlipstreamEngine(
                         // Drop pinned CDN edge URL on repeated failures to re-resolve fresh edge
                         resolvedCdnUrlRef.set(null)
                     }
+
+                    // Safe Switch socket-reset guard: freeze ramp & step down before server IP-blocks all lanes
+                    val msgLower = e.message?.lowercase(Locale.US).orEmpty()
+                    val looksLikeServerRejection = msgLower.contains("reset") ||
+                        msgLower.contains("refused") ||
+                        msgLower.contains("broken pipe") ||
+                        msgLower.contains("stream was reset")
+                    if (task.safeSwitchEnabled && activeNow > 1 && (looksLikeServerRejection || retries >= 2)) {
+                        val safeCap = engageSafeSwitch(
+                            coordinator = coordinator,
+                            host = currentHost,
+                            workerSlotIndex = workerSlotIndex,
+                            activeNow = activeNow,
+                            statusCode = 0,
+                            retryAfterHeader = null,
+                            reason = "connection reset"
+                        )
+                        coordinator.releaseSegment(segment, SegmentStatus.PENDING)
+                        if (workerSlotIndex >= safeCap) {
+                            return
+                        }
+                        delay(RetryBackoff.computeJitteredDelayMs(retries, baseMs = 1_100L, maxMs = 10_000L))
+                        continue
+                    }
+
                     if (activeNow > 2 && retries >= 3) {
                         val limit = hostLimitsGuard.recordThrottleEvent(currentHost, activeNow, 0)
                         coordinator.maxWorkers.set(limit.maxAllowedConnections)
@@ -1054,6 +1235,44 @@ class SlipstreamEngine(
                 activeWorkerCount.decrementAndGet()
             }
         }
+    }
+
+    /**
+     * Safe Switch anti-block circuit breaker:
+     * Immediately freezes lane ramp-up and locks the ceiling below the blocking threshold
+     * so healthy anchor lanes keep downloading without triggering an IP-wide block.
+     */
+    private suspend fun engageSafeSwitch(
+        coordinator: SegmentCoordinator,
+        host: String,
+        workerSlotIndex: Int,
+        activeNow: Int,
+        statusCode: Int,
+        retryAfterHeader: String?,
+        reason: String
+    ): Int {
+        coordinator.rampFrozen.set(true)
+        val currentMax = coordinator.maxWorkers.get().coerceAtLeast(1)
+        val proposedCap = if (workerSlotIndex > 0) {
+            minOf(currentMax - 1, activeNow - 1).coerceAtLeast(1)
+        } else {
+            (activeNow / 2).coerceAtLeast(1)
+        }
+        val locked = hostLimitsGuard.recordSafeSwitchLock(
+            host = host,
+            safeCap = proposedCap,
+            statusCode = statusCode,
+            retryAfterHeader = retryAfterHeader
+        )
+        val finalCap = locked.maxAllowedConnections.coerceAtLeast(1)
+        val previousCap = coordinator.maxWorkers.getAndUpdate { cur -> minOf(cur, finalCap) }
+        coordinator.unlockedWorkers.updateAndGet { cur -> minOf(cur, finalCap) }
+
+        val firstTrip = coordinator.safeSwitchTripped.compareAndSet(false, true)
+        if (firstTrip || finalCap < previousCap) {
+            _events.tryEmit(EngineEvent.SafeSwitchEngaged(host = host, lockedLanes = finalCap, reason = reason))
+        }
+        return finalCap
     }
 
     private suspend fun trySwitchToNextMirror(
@@ -1260,6 +1479,7 @@ class SlipstreamEngine(
                     }
 
                     if (allowed > 0) {
+                        coordinator.hasReceivedData.set(true)
                         segment.bytesSinceLastSample.addAndGet(allowed.toLong())
                         // Reset failure & stall counters once this lane makes solid forward progress (>= 1 MB)
                         val progressed = segment.progressSinceRetryReset.addAndGet(allowed.toLong())
@@ -1421,7 +1641,8 @@ class SlipstreamEngine(
         private const val MAX_SEGMENT_RETRIES = 6
         private const val MAX_CONSECUTIVE_STALLS = 8
         private const val RETRY_RESET_PROGRESS_BYTES = 1024L * 1024L // Reset retries after 1 MB progress
-        private const val RAMP_UP_STEP_MS = 350L
+        private const val GRADUAL_STEP_INTERVAL_MS = 1_500L
+        private const val FIXED_SAFE_STAGGER_MS = 60L
         private const val STALL_TIMEOUT_MS = 12_000L
         private const val AIMD_MIN_SPEED_BYTES = 512L * 1024L
     }

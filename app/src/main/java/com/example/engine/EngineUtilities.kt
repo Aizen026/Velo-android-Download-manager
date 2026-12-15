@@ -91,16 +91,29 @@ class BandwidthLimiter {
  * Size- and speed-aware dynamic segment planner.
  */
 object SegmentPlanner {
-    fun computeOptimalLanes(totalBytes: Long, requestedConnections: Int, supportsRanges: Boolean): Int {
+    const val MAX_USER_LANES = 64
+
+    fun computeOptimalLanes(
+        totalBytes: Long,
+        requestedConnections: Int,
+        supportsRanges: Boolean,
+        strictFixed: Boolean = false
+    ): Int {
         if (!supportsRanges || totalBytes <= 0L) return 1
-        val cappedRequest = requestedConnections.coerceIn(1, 16)
+        val cappedRequest = requestedConnections.coerceIn(1, MAX_USER_LANES)
+        if (strictFixed) {
+            // Respect user's exact fixed lane count as long as each lane gets at least 64 KB
+            val maxMeaningful = (totalBytes / (64L * 1024L)).toInt().coerceAtLeast(1)
+            return min(cappedRequest, maxMeaningful).coerceAtLeast(1)
+        }
         val sizeBasedCeiling = when {
             totalBytes < 512L * 1024L -> 1
             totalBytes < 2L * 1024L * 1024L -> 2
             totalBytes < 8L * 1024L * 1024L -> 4
             totalBytes < 32L * 1024L * 1024L -> 8
-            totalBytes < 128L * 1024L * 1024L -> 12
-            else -> 16
+            totalBytes < 128L * 1024L * 1024L -> 16
+            totalBytes < 512L * 1024L * 1024L -> 32
+            else -> MAX_USER_LANES
         }
         return min(cappedRequest, sizeBasedCeiling).coerceAtLeast(1)
     }

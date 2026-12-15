@@ -661,7 +661,13 @@ class SlipstreamEngine(
             }
 
             if (currentCoordinator.needsSingleStreamRestart) {
-                _events.tryEmit(EngineEvent.ResumeInvalidated(task.fileName))
+                if (currentCoordinator.forceUnrangedSingleLane.get()) {
+                    _events.tryEmit(
+                        EngineEvent.InfoNotice("Server restricted parallel ranges — switched ${task.fileName} to 1 steady lane")
+                    )
+                } else {
+                    _events.tryEmit(EngineEvent.ResumeInvalidated(task.fileName))
+                }
                 repository.deleteSegmentsForTask(taskId)
                 val singleSeg = DownloadSegmentEntity(
                     taskId = taskId,
@@ -672,7 +678,12 @@ class SlipstreamEngine(
                     status = SegmentStatus.PENDING.name
                 )
                 val newId = repository.insertSegment(singleSeg)
-                val updatedTask = task.copy(supportsRanges = false, requestedConnections = 1, downloadedBytes = 0L)
+                val updatedTask = task.copy(
+                    supportsRanges = false,
+                    requestedConnections = 1,
+                    laneMode = LaneMode.SINGLE_FIXED.name,
+                    downloadedBytes = 0L
+                )
                 repository.updateTask(updatedTask)
                 RandomAccessFile(stagingFile, "rw").use { freshRaf ->
                     freshRaf.setLength(0L)
@@ -684,6 +695,7 @@ class SlipstreamEngine(
                         maxWorkers = AtomicInteger(1),
                         workStealCounter = AtomicInteger(0)
                     )
+                    fallbackCoord.forceHttp2Client.set(true)
                     activeCoordinators[taskId] = fallbackCoord
                     currentCoordinator = fallbackCoord
                     runWorkersAndTelemetry(updatedTask, fallbackCoord, freshRaf.channel, 1, prefs, activeSourceRef)
@@ -1075,36 +1087,55 @@ class SlipstreamEngine(
                 coordinator.releaseSegment(segment, SegmentStatus.PAUSED)
                 throw ce
             } catch (e: LinkExpiredException) {
-                // Safe Switch 403 Concurrency Shield: many servers return HTTP 403 when per-IP
-                // parallel connections exceed their limit. If healthy lanes are already running,
-                // sacrifice only the offending extra lane(s) so active lanes stay unblocked!
-                val activeNow = activeWorkerCount.get()
-                if (task.safeSwitchEnabled &&
-                    e.statusCode == 403 &&
-                    (activeNow > 1 || (workerSlotIndex > 0 && coordinator.hasReceivedData.get()))
+                // Tier 1: Many WAFs/CDNs (Cloudflare, Akamai, filehosters) return HTTP 403/401 when
+                // multi-socket mode forces HTTP/1.1-only TLS ALPN. Switch to HTTP/2 okHttpClient and retry!
+                if (e.usedMultiSocket) {
+                    coordinator.forceHttp2Client.set(true)
+                    coordinator.releaseSegment(segment, SegmentStatus.PENDING)
+                    delay(RetryBackoff.computeJitteredDelayMs(1, baseMs = 350L, maxMs = 1_200L))
+                    continue
+                }
+
+                // Tier 2: Multi-lane concurrency-block shield (HTTP 403/401/410 on strict servers that
+                // reject >1 connection per IP or single-slot tokens). Freeze ramp & step down lanes
+                // (all the way to 1 protected anchor lane if needed) instead of falsely saying Link Expired!
+                val activeNow = activeWorkerCount.get().coerceAtLeast(1)
+                val currentMax = coordinator.maxWorkers.get().coerceAtLeast(1)
+                if (currentMax > 1 &&
+                    (task.safeSwitchEnabled || activeNow > 1 || workerSlotIndex > 0 || coordinator.hasReceivedData.get())
                 ) {
                     val safeCap = engageSafeSwitch(
                         coordinator = coordinator,
                         host = currentHost,
                         workerSlotIndex = workerSlotIndex,
-                        activeNow = activeNow,
-                        statusCode = 403,
+                        activeNow = maxOf(activeNow, currentMax),
+                        statusCode = e.statusCode,
                         retryAfterHeader = null,
-                        reason = "HTTP 403 lane limit"
+                        reason = "HTTP ${e.statusCode} lane limit"
                     )
                     coordinator.releaseSegment(segment, SegmentStatus.PENDING)
                     if (workerSlotIndex >= safeCap) {
                         return
                     }
-                    delay(RetryBackoff.computeJitteredDelayMs(1, baseMs = 1_200L, maxMs = 4_000L))
+                    delay(RetryBackoff.computeJitteredDelayMs(1, baseMs = 900L, maxMs = 3_000L))
                     continue
                 }
 
-                // If a pinned redirect CDN URL expired, retry once against the original source URL before failing
+                // Tier 3: If a pinned redirect CDN URL expired, retry once against the original source URL
                 if (resolvedCdnUrlRef.getAndSet(null) != null && currentSourceUrl != activeSourceRef.get()) {
                     coordinator.releaseSegment(segment, SegmentStatus.PENDING)
                     continue
                 }
+
+                // Tier 4: Some servers reject any Range header with HTTP 403. Fall back cleanly to a
+                // plain un-ranged single-stream HTTP/2 GET (matching 1 Fixed behavior) before failing!
+                if (e.wasRangedRequest && coordinator.forceUnrangedSingleLane.compareAndSet(false, true)) {
+                    coordinator.forceHttp2Client.set(true)
+                    coordinator.needsSingleStreamRestart = true
+                    coordinator.releaseSegment(segment, SegmentStatus.PAUSED)
+                    return
+                }
+
                 val switched = trySwitchToNextMirror(task, mirrorCandidates, mirrorIndex, activeSourceRef, prefs)
                 if (switched) {
                     resolvedCdnUrlRef.set(null)
@@ -1333,14 +1364,17 @@ class SlipstreamEngine(
         val reqBuilder = Request.Builder()
             .url(sourceUrl)
             .get()
-            .header("Connection", "keep-alive")
         HttpProbeClient.applyStandardBrowserHeaders(
             builder = reqBuilder,
             defaultUserAgent = prefs.userAgentProfile.headerValue,
             customHeaders = safeHeaders
         )
 
-        val isRangedRequest = task.supportsRanges && endOffset >= 0L
+        // When starting fresh from byte 0 covering the full file (1 Fixed or Lane 1 of Gradual 1->2->3),
+        // issue a clean plain browser GET without Range/If-Range so strict WAFs & signed URLs accept it identically to Chrome.
+        val isFullFileFreshRequest = startOffset == 0L &&
+            (endOffset < 0L || (task.totalBytes > 0L && endOffset >= task.totalBytes - 1L))
+        val isRangedRequest = task.supportsRanges && endOffset >= 0L && !isFullFileFreshRequest
         if (isRangedRequest) {
             reqBuilder.header("Range", "bytes=$startOffset-$endOffset")
             val validator = task.eTag ?: task.lastModified
@@ -1349,10 +1383,11 @@ class SlipstreamEngine(
             }
         }
 
-        // Use dedicated HTTP/1.1 multi-socket client for parallel ranged lanes on fresh attempts;
-        // automatically fall back to HTTP/2-capable okHttpClient if a lane stalled or retried.
+        // Use dedicated HTTP/1.1 multi-socket client only for true parallel ranged lanes when the host
+        // hasn't rejected HTTP/1.1 ALPN; automatically fall back to HTTP/2 okHttpClient on any 403/retry/stall.
         val useMultiSocket = prefs.multiSocketMode &&
             isRangedRequest &&
+            !coordinator.forceHttp2Client.get() &&
             coordinator.maxWorkers.get() > 1 &&
             segment.retryCount.get() == 0 &&
             segment.consecutiveStalls.get() == 0
@@ -1373,7 +1408,11 @@ class SlipstreamEngine(
                 throw ThrottleException(code, response.header("Retry-After"))
             }
             if (code == 401 || code == 403 || code == 410) {
-                throw LinkExpiredException(code)
+                throw LinkExpiredException(
+                    statusCode = code,
+                    usedMultiSocket = useMultiSocket,
+                    wasRangedRequest = isRangedRequest
+                )
             }
             if (!response.isSuccessful && code != 206) {
                 throw IOException("HTTP $code ${response.message}")
@@ -1569,7 +1608,7 @@ class SlipstreamEngine(
                 customHeaders = safeHeaders
             )
 
-            val client = if (prefs.multiSocketMode) multiSocketClient else okHttpClient
+            val client = if (prefs.multiSocketMode && !coordinator.forceHttp2Client.get()) multiSocketClient else okHttpClient
             val call = client.newCall(reqBuilder.build())
             val cancelHandle = currentCoroutineContext().job.invokeOnCompletion { call.cancel() }
             try {
@@ -1632,7 +1671,11 @@ class SlipstreamEngine(
         val retryAfterHeader: String? = null
     ) : IOException("Server throttled with HTTP $statusCode")
 
-    private class LinkExpiredException(val statusCode: Int) : IOException("Download link expired (HTTP $statusCode)")
+    private class LinkExpiredException(
+        val statusCode: Int,
+        val usedMultiSocket: Boolean = false,
+        val wasRangedRequest: Boolean = false
+    ) : IOException("Download link expired (HTTP $statusCode)")
 
     companion object {
         private const val IO_READ_CHUNK_SIZE = 32 * 1024

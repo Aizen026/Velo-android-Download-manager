@@ -91,6 +91,8 @@ internal class SegmentCoordinator(
     val hasReceivedData = AtomicBoolean(false)
     val rampFrozen = AtomicBoolean(false)
     val safeSwitchTripped = AtomicBoolean(false)
+    val forceHttp2Client = AtomicBoolean(false)
+    val forceUnrangedSingleLane = AtomicBoolean(false)
     val unlockedWorkers = AtomicInteger(
         if (task.laneModeEnum == LaneMode.GRADUAL_STEP) 1 else maxWorkers.get().coerceAtLeast(1)
     )
